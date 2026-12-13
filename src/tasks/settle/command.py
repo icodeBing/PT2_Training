@@ -13,6 +13,11 @@ import torch
 from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
 
+from src.tasks.velocity.mdp.velocity_command import (
+  AdaptiveGaitPhaseCfg,
+  commanded_gait_targets,
+)
+
 if TYPE_CHECKING:
   import viser
   from mjlab.envs import ManagerBasedRlEnv
@@ -87,6 +92,8 @@ class SettleCommandCfg(CommandTermCfg):
   test_point: int = 0
   test_delay_s: float = 2.0
   test_hold_s: float = 8.0
+  # Optional PT2_gait omnidirectional gait phase oscillator.
+  gait_phase: AdaptiveGaitPhaseCfg | None = None
 
   def build(self, env: ManagerBasedRlEnv) -> SettleCommand:
     return SettleCommand(self, env)
@@ -134,6 +141,10 @@ class SettleCommand(CommandTerm):
     self.hand_velocity = torch.zeros_like(self.anchor)
     self.expected_load = torch.zeros_like(self.anchor)
     self._command = torch.zeros(n, 3, device=self.device)
+    # PT2_gait omnidirectional alternating gait phase clock.
+    self.gait_phase = torch.zeros(n, device=self.device)
+    self.gait_phase_active = torch.zeros(n, dtype=torch.bool, device=self.device)
+    self.gait_phase_target_cadence = torch.zeros(n, device=self.device)
     # Optional Viser GUI handles populated during interactive playback.
     self._gui_enabled: viser.GuiCheckboxHandle | None = None
     self._gui_mode: viser.GuiDropdownHandle | None = None
@@ -152,6 +163,59 @@ class SettleCommand(CommandTerm):
     """Planar tracking command in body yaw coordinates for locomotion rewards."""
     return self._command
 
+  @property
+  def gait_phase_observation(self) -> torch.Tensor | None:
+    """Return (sin(2pi*phase), cos(2pi*phase)) matching PT2_gait's observation."""
+    phase_cfg = self.cfg.gait_phase
+    if phase_cfg is None:
+      return None
+    angle = 2.0 * math.pi * self.gait_phase
+    obs = torch.stack((torch.sin(angle), torch.cos(angle)), dim=-1)
+    if phase_cfg.zero_observation_when_inactive:
+      obs = torch.where(
+        self.gait_phase_active.unsqueeze(-1), obs, torch.zeros_like(obs)
+      )
+    return obs
+
+  def _update_gait_phase(self, dt: float) -> None:
+    phase_cfg = self.cfg.gait_phase
+    if phase_cfg is None:
+      return
+    _, gait_speed, cadence, _ = commanded_gait_targets(
+      self._command,
+      phase_cfg.cadence_offset,
+      phase_cfg.cadence_slope,
+      phase_cfg.cadence_range,
+      phase_cfg.turning_radius,
+      getattr(phase_cfg, "pure_lateral_cadence_scale", 1.0),
+      getattr(phase_cfg, "pure_turn_cadence_scale", 1.0),
+      getattr(phase_cfg, "command_threshold", 0.05),
+      getattr(phase_cfg, "forward_cadence_scale", 1.0),
+      getattr(phase_cfg, "backward_cadence_scale", 1.0),
+    )
+    active = gait_speed >= phase_cfg.command_threshold
+    if phase_cfg.restart_at_zero_on_activation:
+      newly_active = active & ~self.gait_phase_active
+      self.gait_phase = torch.where(
+        ~active,
+        torch.zeros_like(self.gait_phase),
+        torch.where(
+          newly_active,
+          torch.zeros_like(self.gait_phase),
+          torch.remainder(self.gait_phase + 0.5 * cadence * dt, 1.0),
+        ),
+      )
+    else:
+      self.gait_phase = torch.where(
+        active,
+        torch.remainder(self.gait_phase + 0.5 * cadence * dt, 1.0),
+        torch.zeros_like(self.gait_phase),
+      )
+    self.gait_phase_active = active
+    self.gait_phase_target_cadence = torch.where(
+      active, cadence, torch.zeros_like(cadence)
+    )
+
   def reset(self, env_ids: torch.Tensor | slice | None) -> dict[str, float]:
     self.initialized[env_ids] = False
     self.offset[env_ids] = 0.0
@@ -159,6 +223,9 @@ class SettleCommand(CommandTerm):
     self.body_velocity[env_ids] = 0.0
     self.applied_load[env_ids] = 0.0
     self.test_time[env_ids] = 0.0
+    self.gait_phase[env_ids] = 0.0
+    self.gait_phase_active[env_ids] = False
+    self.gait_phase_target_cadence[env_ids] = 0.0
     return super().reset(env_ids)
 
   def _standing_geometry(self) -> tuple[torch.Tensor, float]:
@@ -354,6 +421,7 @@ class SettleCommand(CommandTerm):
       torch.cat((body_vel, torch.zeros_like(body_vel[:, :1])), -1),
     )
     self._command[ids, :2] = body_vel_b[:, :2]
+    self._update_gait_phase(self._env.step_dt)
 
     # Integrate virtual arms in the root frame.
     safe = self.safe[ids, :, None]

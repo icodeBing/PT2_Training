@@ -1,9 +1,11 @@
-"""Three-stage SETTLE RL (teacher -> adapt -> finetune) on AMP-mjlab-pt2's rsl_rl."""
+"""Three-stage SETTLE RL (teacher -> adapt -> finetune) with optional lower-body AMP."""
 
 from __future__ import annotations
 
 import copy
 import os
+import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,13 +16,19 @@ from torch.distributions import Normal
 
 from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 from rsl_rl.algorithms import PPO
-from rsl_rl.modules import ActorCritic, EmpiricalNormalization
+from rsl_rl.modules import ActorCritic, Discriminator, EmpiricalNormalization
 from rsl_rl.runners.on_policy_runner import (
   OnPolicyRunner,
   _migrate_train_cfg,
   _unpack_obs,
+  _unpack_step,
 )
-from rsl_rl.utils import resolve_nn_activation
+from rsl_rl.storage import ReplayBuffer
+from rsl_rl.utils import AMPLoader, Normalizer, resolve_nn_activation, store_code_state
+
+from src.tasks.amp_loco.config.pt2_gait.constants import PT2_GAIT_MOTION_DIR
+from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import PT2_ANCHOR_NAME
+from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES
 
 Stage = Literal["teacher", "adapt", "finetune"]
 STAGES: tuple[Stage, ...] = ("teacher", "adapt", "finetune")
@@ -67,7 +75,6 @@ class SettleActorCritic(ActorCritic):
     noise_std_type: str = "scalar",
     **kwargs,
   ):
-    # Initialize base ActorCritic with actor input = obs + latent_dim.
     super().__init__(
       num_actor_obs + self.latent_dim,
       num_critic_obs,
@@ -82,7 +89,6 @@ class SettleActorCritic(ActorCritic):
     self.stage: Stage = stage
     self.num_actor_obs = num_actor_obs
     self.num_critic_obs = num_critic_obs
-    # LayerNorm prevents teacher latent collapse (learned from YiDong/GENTLE sb_mjlab).
     self.teacher_encoder = nn.Sequential(
       _build_mlp(num_critic_obs, self.latent_dim, (256, 128), activation),
       nn.LayerNorm(self.latent_dim),
@@ -179,15 +185,35 @@ class SettleExport(nn.Module):
 
 
 class SettlePPO(PPO):
-  """Three-stage PPO + latent adaptation with action-std clamping."""
+  """Three-stage PPO + latent adaptation + optional lower-body AMP discriminator."""
 
   max_action_std = 0.60
   min_action_std = 0.15
 
-  def __init__(self, policy: SettleActorCritic, **kwargs):
+  def __init__(
+    self,
+    policy: SettleActorCritic,
+    *,
+    discriminator: Discriminator | None = None,
+    amp_data: AMPLoader | None = None,
+    amp_normalizer: Normalizer | None = None,
+    amp_replay_buffer_size: int = 100_000,
+    amploss_coef: float = 1.0,
+    **kwargs,
+  ):
     super().__init__(policy, **kwargs)
     self.settle_policy: SettleActorCritic = policy
-    # Keep PPO optimizer disjoint from adapt_encoder during teacher stage.
+    self.discriminator = discriminator
+    self.amp_data = amp_data
+    self.amp_normalizer = amp_normalizer
+    self.amploss_coef = amploss_coef
+    self.amp_storage: ReplayBuffer | None = None
+    if discriminator is not None:
+      discriminator.to(self.device)
+      self.amp_storage = ReplayBuffer(
+        discriminator.input_dim // 2, amp_replay_buffer_size, self.device
+      )
+
     if policy.stage == "teacher":
       ppo_params = [
         p
@@ -202,7 +228,24 @@ class SettlePPO(PPO):
       ]
     else:
       ppo_params = list(policy.parameters())
-    self.optimizer = optim.Adam(ppo_params, lr=self.learning_rate)
+
+    param_groups: list[dict] = [{"params": ppo_params, "name": "policy"}]
+    if discriminator is not None:
+      param_groups.extend(
+        [
+          {
+            "params": discriminator.trunk.parameters(),
+            "weight_decay": 1e-3,
+            "name": "amp_trunk",
+          },
+          {
+            "params": discriminator.amp_linear.parameters(),
+            "weight_decay": 1e-2,
+            "name": "amp_head",
+          },
+        ]
+      )
+    self.optimizer = optim.Adam(param_groups, lr=self.learning_rate)
     self.adapt_optimizer = optim.Adam(policy.adapt_encoder.parameters(), lr=3e-4)
     if policy.stage == "adapt":
       self.learning_rate = self.adapt_optimizer.param_groups[0]["lr"]
@@ -228,6 +271,12 @@ class SettlePPO(PPO):
     self.transition.privileged_observations = critic_obs
     return self.transition.actions
 
+  def record_amp_transition(
+    self, amp_obs: torch.Tensor, next_amp_obs: torch.Tensor
+  ) -> None:
+    if self.amp_storage is not None:
+      self.amp_storage.insert(amp_obs, next_amp_obs)
+
   def compute_returns(self, last_critic_obs: torch.Tensor) -> None:
     if self.settle_policy.stage != "adapt":
       super().compute_returns(last_critic_obs)
@@ -236,23 +285,51 @@ class SettlePPO(PPO):
     mean_value_loss = 0.0
     mean_surrogate_loss = 0.0
     mean_entropy = 0.0
+    mean_amp_loss = 0.0
+    mean_grad_pen_loss = 0.0
+    mean_policy_pred = 0.0
+    mean_expert_pred = 0.0
+
     generator = self.storage.mini_batch_generator(
       self.num_mini_batches, self.num_learning_epochs
     )
-    for (
-      obs_batch,
-      critic_obs_batch,
-      actions_batch,
-      target_values_batch,
-      advantages_batch,
-      returns_batch,
-      old_actions_log_prob_batch,
-      old_mu_batch,
-      old_sigma_batch,
-      _hid_states_batch,
-      _masks_batch,
-      _rnd_state_batch,
-    ) in generator:
+    use_amp = (
+      self.discriminator is not None
+      and self.amp_storage is not None
+      and self.amp_data is not None
+      and self.amp_storage.num_samples > 0
+    )
+    if use_amp:
+      assert self.amp_storage is not None and self.amp_data is not None
+      mini_batch_size = max(
+        self.storage.num_envs * self.storage.num_transitions_per_env // self.num_mini_batches,
+        1,
+      )
+      amp_policy_gen = self.amp_storage.feed_forward_generator(
+        self.num_learning_epochs * self.num_mini_batches, mini_batch_size
+      )
+      amp_expert_gen = self.amp_data.feed_forward_generator(
+        self.num_learning_epochs * self.num_mini_batches, mini_batch_size
+      )
+    else:
+      amp_policy_gen = None
+      amp_expert_gen = None
+
+    for batch in generator:
+      (
+        obs_batch,
+        critic_obs_batch,
+        actions_batch,
+        target_values_batch,
+        advantages_batch,
+        returns_batch,
+        old_actions_log_prob_batch,
+        old_mu_batch,
+        old_sigma_batch,
+        _hid_states_batch,
+        _masks_batch,
+        _rnd_state_batch,
+      ) = batch
       if self.normalize_advantage_per_mini_batch:
         with torch.no_grad():
           advantages_batch = (advantages_batch - advantages_batch.mean()) / (
@@ -307,6 +384,43 @@ class SettlePPO(PPO):
         + self.value_loss_coef * value_loss
         - self.entropy_coef * entropy_batch.mean()
       )
+
+      if use_amp and amp_policy_gen is not None and amp_expert_gen is not None:
+        assert self.discriminator is not None
+        policy_state, policy_next_state = next(amp_policy_gen)
+        expert_state, expert_next_state = next(amp_expert_gen)
+        raw_policy_state, raw_expert_state = policy_state, expert_state
+        if self.amp_normalizer is not None:
+          with torch.no_grad():
+            policy_state = self.amp_normalizer.normalize_torch(policy_state, self.device)
+            policy_next_state = self.amp_normalizer.normalize_torch(
+              policy_next_state, self.device
+            )
+            expert_state = self.amp_normalizer.normalize_torch(expert_state, self.device)
+            expert_next_state = self.amp_normalizer.normalize_torch(
+              expert_next_state, self.device
+            )
+        policy_d = self.discriminator(
+          torch.cat([policy_state, policy_next_state], dim=-1)
+        )
+        expert_d = self.discriminator(
+          torch.cat([expert_state, expert_next_state], dim=-1)
+        )
+        expert_loss = nn.functional.mse_loss(expert_d, torch.ones_like(expert_d))
+        policy_loss = nn.functional.mse_loss(policy_d, -torch.ones_like(policy_d))
+        amp_loss = 0.5 * (expert_loss + policy_loss)
+        grad_pen_loss = self.discriminator.compute_grad_pen(
+          expert_state, expert_next_state, lambda_=10
+        )
+        loss = loss + self.amploss_coef * (amp_loss + grad_pen_loss)
+        if self.amp_normalizer is not None:
+          self.amp_normalizer.update(raw_policy_state.cpu().numpy())
+          self.amp_normalizer.update(raw_expert_state.cpu().numpy())
+        mean_amp_loss += amp_loss.item()
+        mean_grad_pen_loss += grad_pen_loss.item()
+        mean_policy_pred += policy_d.mean().item()
+        mean_expert_pred += expert_d.mean().item()
+
       self.optimizer.zero_grad()
       loss.backward()
       nn.utils.clip_grad_norm_(self.settle_policy.parameters(), self.max_grad_norm)
@@ -322,19 +436,23 @@ class SettlePPO(PPO):
     mean_entropy /= num_updates
     self.storage.clear()
     self._clamp_action_std()
-    return {
+    stats = {
       "value_function": mean_value_loss,
       "surrogate": mean_surrogate_loss,
       "entropy": mean_entropy,
     }
+    if use_amp:
+      stats["amp"] = mean_amp_loss / num_updates
+      stats["grad_pen"] = mean_grad_pen_loss / num_updates
+      stats["amp_policy_pred"] = mean_policy_pred / num_updates
+      stats["amp_expert_pred"] = mean_expert_pred / num_updates
+    return stats
 
   def update(self) -> dict[str, float]:
     stage = self.settle_policy.stage
     if stage == "finetune":
       return self._ppo_update()
 
-    # Pretrain adapt_encoder on teacher rollouts (1 epoch), or distill on student
-    # rollouts during adapt (num_learning_epochs) with policy/teacher/critic frozen.
     loss_sum = torch.zeros((), device=self.device)
     batches = 0
     epochs = 1 if stage == "teacher" else self.num_learning_epochs
@@ -362,7 +480,7 @@ class SettlePPO(PPO):
 
 
 class SettleRunner(OnPolicyRunner):
-  """Runner for PT2 SETTLE 3-stage training, stage-checked checkpoints, and ONNX export."""
+  """Runner for PT2 SETTLE 3-stage training with lower-body AMP & ONNX export."""
 
   def __init__(self, env, train_cfg: dict, log_dir: str | None = None, device="cpu"):
     train_cfg = copy.deepcopy(train_cfg)
@@ -401,8 +519,50 @@ class SettleRunner(OnPolicyRunner):
       **self.policy_cfg,
     ).to(self.device)
 
+    # Lower-body AMP discriminator is enabled during teacher/finetune training
+    # (skipped during adapt and during log_dir=None playback for fast startup).
+    discriminator: Discriminator | None = None
+    amp_data: AMPLoader | None = None
+    amp_normalizer: Normalizer | None = None
+    amp_motion_files = train_cfg.get("amp_motion_files", "")
+    self.use_amp = (
+      log_dir is not None
+      and self.stage != "adapt"
+      and bool(amp_motion_files)
+      and "amp" in extras["observations"]
+    )
+    if self.use_amp:
+      robot_entity = self.env.unwrapped.scene["robot"]
+      amp_data = AMPLoader(
+        motion_file=amp_motion_files,
+        body_names=tuple(train_cfg["amp_body_names"]),
+        anchor_name=train_cfg["amp_anchor_name"],
+        all_body_names=robot_entity.body_names,
+        device=self.device,
+      )
+      amp_obs_dim = extras["observations"]["amp"].shape[1]
+      if amp_data.observation_dim != amp_obs_dim:
+        raise ValueError(
+          f"Lower-body AMP dim mismatch: loader={amp_data.observation_dim}, env={amp_obs_dim}"
+        )
+      amp_normalizer = Normalizer(amp_obs_dim)
+      discriminator = Discriminator(
+        amp_obs_dim * 2,
+        train_cfg.get("amp_reward_coef", 0.3),
+        list(train_cfg.get("amp_discr_hidden_dims", (512, 256))),
+        self.device,
+        train_cfg.get("amp_task_reward_lerp", 0.75),
+      ).to(self.device)
+
     self.alg = SettlePPO(
-      policy, device=self.device, **self.alg_cfg, multi_gpu_cfg=self.multi_gpu_cfg
+      policy,
+      discriminator=discriminator,
+      amp_data=amp_data,
+      amp_normalizer=amp_normalizer,
+      amp_replay_buffer_size=int(train_cfg.get("amp_replay_buffer_size", 100_000)),
+      device=self.device,
+      **self.alg_cfg,
+      multi_gpu_cfg=self.multi_gpu_cfg,
     )
     self.num_steps_per_env = self.cfg["num_steps_per_env"]
     self.save_interval = self.cfg["save_interval"]
@@ -434,14 +594,112 @@ class SettleRunner(OnPolicyRunner):
     self.current_learning_iteration = 0
     self.git_status_repos = []
 
+  def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
+    if not self.use_amp:
+      return super().learn(
+        num_learning_iterations, init_at_random_ep_len=init_at_random_ep_len
+      )
+
+    if self.log_dir is not None and self.writer is None and not self.disable_logs:
+      from torch.utils.tensorboard import SummaryWriter
+
+      self.logger_type = "tensorboard"
+      self.writer = SummaryWriter(log_dir=self.log_dir, flush_secs=10)
+
+    if init_at_random_ep_len:
+      self.env.episode_length_buf = torch.randint_like(
+        self.env.episode_length_buf, high=int(self.env.max_episode_length)
+      )
+
+    obs, extras = _unpack_obs(self.env.get_observations())
+    privileged_obs = extras["observations"][self.privileged_obs_type].to(self.device)
+    amp_obs = extras["observations"]["amp"].to(self.device)
+    obs = obs.to(self.device)
+    self.train_mode()
+
+    ep_infos = []
+    rewbuffer = deque(maxlen=500)
+    lenbuffer = deque(maxlen=500)
+    cur_reward_sum = torch.zeros(self.env.num_envs, dtype=torch.float, device=self.device)
+    cur_episode_length = torch.zeros(
+      self.env.num_envs, dtype=torch.float, device=self.device
+    )
+
+    assert self.alg.discriminator is not None
+    start_iter = self.current_learning_iteration
+    tot_iter = start_iter + num_learning_iterations
+    for it in range(start_iter, tot_iter):
+      start = time.time()
+      with torch.inference_mode():
+        for _ in range(self.num_steps_per_env):
+          actions = self.alg.act(obs, privileged_obs)
+          obs, rewards, dones, infos = _unpack_step(
+            *self.env.step(actions.to(self.env.device))
+          )
+          obs = self.obs_normalizer(obs.to(self.device))
+          privileged_obs = self.privileged_obs_normalizer(
+            infos["observations"][self.privileged_obs_type].to(self.device)
+          )
+          next_amp_obs = infos["observations"]["amp"].to(self.device)
+          rewards = rewards.to(self.device)
+          dones = dones.to(self.device)
+
+          # Blend task reward with lower-body AMP style reward (75% task / 25% style).
+          # Only record non-terminal transitions so episode resets do not create jumps.
+          valid = dones == 0
+          rewards = self.alg.discriminator.predict_amp_reward(
+            amp_obs, next_amp_obs, rewards, normalizer=self.alg.amp_normalizer
+          )[0]
+          if valid.any():
+            self.alg.record_amp_transition(amp_obs[valid], next_amp_obs[valid])
+          amp_obs = next_amp_obs
+
+          self.alg.process_env_step(rewards, dones, infos)
+
+          if self.log_dir is not None:
+            if "episode" in infos:
+              ep_infos.append(infos["episode"])
+            elif "log" in infos:
+              ep_infos.append(infos["log"])
+            cur_reward_sum += rewards
+            cur_episode_length += 1
+            new_ids = (dones > 0).nonzero(as_tuple=False)
+            rewbuffer.extend(cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist())
+            lenbuffer.extend(cur_episode_length[new_ids][:, 0].cpu().numpy().tolist())
+            cur_reward_sum[new_ids] = 0
+            cur_episode_length[new_ids] = 0
+
+        stop = time.time()
+        collection_time = stop - start
+        start = stop
+        self.alg.compute_returns(privileged_obs)
+
+      loss_dict = self.alg.update()
+      stop = time.time()
+      learn_time = stop - start
+      self.current_learning_iteration = it
+      if self.log_dir is not None and not self.disable_logs:
+        self.log(locals())
+        if it % self.save_interval == 0:
+          self.save(os.path.join(self.log_dir, f"model_{it}.pt"))
+      ep_infos.clear()
+      if it == start_iter and not self.disable_logs and self.git_status_repos:
+        store_code_state(self.log_dir, self.git_status_repos)
+
+    if self.log_dir is not None and not self.disable_logs:
+      self.save(
+        os.path.join(self.log_dir, f"model_{self.current_learning_iteration}.pt")
+      )
+
   def train_mode(self) -> None:
     super().train_mode()
-    # Keep teacher's input normalization frozen in adapt & finetune.
     if self.stage != "teacher" and self.empirical_normalization:
       self.obs_normalizer.eval()
       self.privileged_obs_normalizer.eval()
     if self.stage == "adapt":
       self.alg.policy.critic.eval()
+    if self.alg.discriminator is not None:
+      self.alg.discriminator.train()
 
   def save(self, path: str, infos=None) -> None:
     saved_dict = {
@@ -451,6 +709,9 @@ class SettleRunner(OnPolicyRunner):
       "iter": self.current_learning_iteration,
       "infos": {**(infos or {}), "settle_stage": self.stage},
     }
+    if self.alg.discriminator is not None:
+      saved_dict["discriminator_state_dict"] = self.alg.discriminator.state_dict()
+      saved_dict["amp_normalizer"] = self.alg.amp_normalizer
     if self.empirical_normalization:
       saved_dict["obs_norm_state_dict"] = self.obs_normalizer.state_dict()
       saved_dict["privileged_obs_norm_state_dict"] = (
@@ -472,6 +733,13 @@ class SettleRunner(OnPolicyRunner):
         f"{self.stage} policy requires a {self.stage} checkpoint, received {source!r}"
       )
     self.alg.policy.load_state_dict(loaded_dict["model_state_dict"], strict=True)
+    if (
+      self.alg.discriminator is not None
+      and "discriminator_state_dict" in loaded_dict
+    ):
+      self.alg.discriminator.load_state_dict(loaded_dict["discriminator_state_dict"])
+      if "amp_normalizer" in loaded_dict and loaded_dict["amp_normalizer"] is not None:
+        self.alg.amp_normalizer = loaded_dict["amp_normalizer"]
     if self.empirical_normalization:
       self.obs_normalizer.load_state_dict(loaded_dict["obs_norm_state_dict"])
       self.privileged_obs_normalizer.load_state_dict(
@@ -532,9 +800,22 @@ class SettleActorCfg(RslRlModelCfg):
   stage: Stage = "teacher"
 
 
-def pt2_settle_ppo_cfg(stage: Stage) -> RslRlOnPolicyRunnerCfg:
-  """Return PPO + latent adaptation config for one PT2 SETTLE stage."""
-  return RslRlOnPolicyRunnerCfg(
+@dataclass
+class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
+  """Runner config carrying lower-body-only AMP settings for PT2 SETTLE."""
+
+  amp_motion_files: str = PT2_GAIT_MOTION_DIR
+  amp_body_names: tuple[str, ...] = PT2_LOWER_AMP_BODY_NAMES
+  amp_anchor_name: str = PT2_ANCHOR_NAME
+  amp_reward_coef: float = 0.3
+  amp_task_reward_lerp: float = 0.75
+  amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
+  amp_replay_buffer_size: int = 100_000
+
+
+def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:
+  """Return PPO + latent adaptation + lower-body AMP config for one PT2 SETTLE stage."""
+  return SettleRunnerCfg(
     actor=SettleActorCfg(
       stage=stage,
       hidden_dims=(512, 256, 128),
@@ -570,6 +851,15 @@ def pt2_settle_ppo_cfg(stage: Stage) -> RslRlOnPolicyRunnerCfg:
     logger="tensorboard",
     experiment_name=f"pt2_settle_{stage}",
     save_interval=500,
-    max_iterations=30_000 if stage == "teacher" else (10_000 if stage == "adapt" else 20_000),
+    max_iterations=30_000
+    if stage == "teacher"
+    else (10_000 if stage == "adapt" else 20_000),
     upload_model=False,
+    amp_motion_files=PT2_GAIT_MOTION_DIR,
+    amp_body_names=PT2_LOWER_AMP_BODY_NAMES,
+    amp_anchor_name=PT2_ANCHOR_NAME,
+    amp_reward_coef=0.3,
+    amp_task_reward_lerp=0.75,
+    amp_discr_hidden_dims=(512, 256),
+    amp_replay_buffer_size=100_000,
   )

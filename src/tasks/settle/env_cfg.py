@@ -1,4 +1,11 @@
-"""Flat-ground force-compliant threshold-following environment for PT2."""
+"""Flat-ground force-compliant threshold-following environment for PT2.
+
+Combines:
+- SETTLE upper-body compliance & admittance velocity targets (4 arm contact points),
+- PT2_gait's calibrated omnidirectional AdaptiveGaitPhase clock & contact schedule,
+- Lower-body-only AMP observations (7 leg/pelvis links, excluding all 4 arm links)
+  so human-like stepping style never fights upper-body compliance.
+"""
 
 from __future__ import annotations
 
@@ -21,6 +28,7 @@ from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import (
   POLICY_DT_S,
   PT2_AMP_BODY_NAMES,
   PT2_ANCHOR_NAME,
+  PT2_FOOT_BODY_NAMES,
   PT2_ROOT_NAME,
 )
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.env_cfgs import (
@@ -32,13 +40,50 @@ from src.tasks.settle.command import SettleCommandCfg
 from src.tasks.settle.gait import (
   GaitReward,
   LowerBodyVariablePosture,
-  feet_mode_symmetry,
   foot_distance_penalty,
+)
+from src.tasks.velocity.mdp import AdaptiveGaitPhaseCfg
+
+# Lower-body-only AMP body list (7 links): excludes all 4 arm links so the AMP
+# style discriminator guides natural upright stepping without resisting arm compliance.
+PT2_LOWER_AMP_BODY_NAMES = (
+  "base_link",
+  "left_hip_roll_link",
+  "left_knee_pitch_link",
+  "left_ankle_roll_link",
+  "right_hip_roll_link",
+  "right_knee_pitch_link",
+  "right_ankle_roll_link",
 )
 
 
+def _pt2_settle_gait_phase_cfg() -> AdaptiveGaitPhaseCfg:
+  """PT2_gait's calibrated omnidirectional alternating gait phase oscillator."""
+  return AdaptiveGaitPhaseCfg(
+    kinematic_joint_names=("left_knee_pitch_joint", "right_knee_pitch_joint"),
+    kinematic_joint_signs=(1.0, 1.0),
+    cadence_offset=0.78,
+    cadence_slope=1.225,
+    cadence_range=(1.2, 2.0),
+    pure_lateral_cadence_scale=1.5,
+    pure_turn_cadence_scale=1.5,
+    forward_cadence_scale=1.3,
+    backward_cadence_scale=1.2,
+    turning_radius=0.12,
+    command_threshold=0.05,
+    min_joint_amplitude=0.08,
+    full_joint_amplitude=0.35,
+    correction_gain=0.75,
+    max_correction_rate=0.12,
+    stop_correction_rate=0.75,
+    zero_observation_when_inactive=True,
+    use_kinematic_correction=False,
+    restart_at_zero_on_activation=True,
+  )
+
+
 def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
-  """Proprioceptive actor obs (5-frame history) and privileged critic obs (3-frame)."""
+  """Proprioceptive actor (5-frame), privileged critic (3-frame), lower-body AMP (1-frame)."""
   actor_terms = {
     "base_ang_vel": ObservationTermCfg(
       func=amp_mdp.builtin_sensor,
@@ -50,6 +95,10 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
       noise=Unoise(n_min=-0.05, n_max=0.05),
     ),
     "command": ObservationTermCfg(func=mdp.safe_and_heading),
+    "gait_phase": ObservationTermCfg(
+      func=amp_mdp.gait_phase,
+      params={"command_name": "twist"},
+    ),
     "joint_pos": ObservationTermCfg(
       func=amp_mdp.joint_pos_rel,
       noise=Unoise(n_min=-0.01, n_max=0.01),
@@ -73,13 +122,13 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
     actor_terms[name].delay_min_lag = min_lag
     actor_terms[name].delay_max_lag = max_lag
 
-  def body_term(func) -> ObservationTermCfg:
+  def body_term(func, body_names: tuple[str, ...]) -> ObservationTermCfg:
     return ObservationTermCfg(
       func=func,
       params={
         "anchor_cfg": SceneEntityCfg("robot", body_names=(PT2_ANCHOR_NAME,)),
         "body_cfg": SceneEntityCfg(
-          "robot", body_names=PT2_AMP_BODY_NAMES, preserve_order=True
+          "robot", body_names=body_names, preserve_order=True
         ),
       },
     )
@@ -88,6 +137,7 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
     "base_ang_vel": deepcopy(actor_terms["base_ang_vel"]),
     "projected_gravity": deepcopy(actor_terms["projected_gravity"]),
     "command": ObservationTermCfg(func=mdp.privileged_following),
+    "gait_phase": deepcopy(actor_terms["gait_phase"]),
     "joint_pos": deepcopy(actor_terms["joint_pos"]),
     "joint_vel": deepcopy(actor_terms["joint_vel"]),
     "actions": deepcopy(actor_terms["actions"]),
@@ -95,8 +145,15 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
       func=amp_mdp.builtin_sensor,
       params={"sensor_name": "robot/imu_lin_vel"},
     ),
-    "body_pos_b": body_term(amp_mdp.robot_body_pos_b),
-    "body_ori_b": body_term(amp_mdp.robot_body_ori_b),
+    "body_pos_b": body_term(amp_mdp.robot_body_pos_b, PT2_AMP_BODY_NAMES),
+    "body_ori_b": body_term(amp_mdp.robot_body_ori_b, PT2_AMP_BODY_NAMES),
+  }
+
+  amp_terms = {
+    "body_pos_b": body_term(amp_mdp.robot_body_pos_b, PT2_LOWER_AMP_BODY_NAMES),
+    "body_ori_b": body_term(amp_mdp.robot_body_ori_b, PT2_LOWER_AMP_BODY_NAMES),
+    "body_lin_vel_b": body_term(amp_mdp.robot_body_lin_vel_b, PT2_LOWER_AMP_BODY_NAMES),
+    "body_ang_vel_b": body_term(amp_mdp.robot_body_ang_vel_b, PT2_LOWER_AMP_BODY_NAMES),
   }
 
   return {
@@ -105,6 +162,9 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
     ),
     "critic": _observation_group_cfg(
       critic_terms, history_length=3, enable_corruption=False
+    ),
+    "amp": _observation_group_cfg(
+      amp_terms, history_length=1, enable_corruption=False
     ),
   }
 
@@ -125,10 +185,15 @@ def _soft_landing(env, sensor_name: str = "feet_ground_contact") -> object:
 
 
 def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-  """Build the PT2 SETTLE force-compliant threshold-following environment."""
+  """Build the PT2 SETTLE environment with PT2_gait phase clock & lower-body AMP."""
   cfg = pt2_env_cfg(play=play, startup_forward=False)
   cfg.episode_length_s = int(1e9) if play else 30.0
-  cfg.commands = {"twist": SettleCommandCfg(debug_vis=play)}
+  cfg.commands = {
+    "twist": SettleCommandCfg(
+      debug_vis=play,
+      gait_phase=_pt2_settle_gait_phase_cfg(),
+    )
+  }
   cfg.curriculum.clear()
   cfg.metrics.clear()
 
@@ -200,39 +265,91 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.0),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
     # Whole-body admittance velocity, balance, uprightness, heading, and survival.
-    "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=1.0),
+    "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=2.0),
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
     "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
+    "base_roll": RewardTermCfg(
+      func=amp_mdp.torso_roll_l2,
+      weight=-3.0,
+      params={"asset_cfg": SceneEntityCfg("robot", body_names=(PT2_ROOT_NAME,))},
+    ),
     "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.5),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     # Per-joint variable posture (waist + 12 leg joints; leaves all 8 arm joints free).
     "lower_body_pose": RewardTermCfg(
       func=LowerBodyVariablePosture,
-      weight=1.5,
+      weight=1.0,
       params={"walking_threshold": 0.05},
     ),
-    # Omnidirectional dt-normalized gait shaping (anti-shuffling + anti-dragging).
+    "hip_roll_deviation_l2": RewardTermCfg(
+      func=amp_mdp.joint_deviation_l2,
+      weight=-0.5,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          "robot", joint_names=("left_hip_roll_joint", "right_hip_roll_joint")
+        ),
+      },
+    ),
+    # PT2_gait phase-locked omnidirectional contact schedule (prevents both
+    # toe-dragging and single-leg freezing by alternating stance/swing every ~0.4s).
+    "gait_phase_contact": RewardTermCfg(
+      func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
+      weight=2.5,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "walk_duty_factor": 0.60,
+        "run_duty_factor": 0.30,
+        "run_start_speed": 0.85,
+        "run_full_speed": 1.35,
+        "transition_width": 0.025,
+        "reward_margin": 0.10,
+        "activity_timeout": 1.0,
+        "foot_names": PT2_FOOT_BODY_NAMES,
+      },
+    ),
+    "flat_touchdown": RewardTermCfg(
+      func=amp_mdp.flat_touchdown,
+      weight=-1.0,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "std": math.radians(15.0),
+        "contact_window_s": 0.08,
+        "deadband": math.radians(3.0),
+        "foot_names": PT2_FOOT_BODY_NAMES,
+        "swing_toe_up_weight": 1.0,
+        "asset_cfg": SceneEntityCfg(
+          "robot", body_names=PT2_FOOT_BODY_NAMES, preserve_order=True
+        ),
+      },
+    ),
+    "walk_air_time_symmetry": RewardTermCfg(
+      func=amp_mdp.forward_feet_air_time_symmetry_huber_l1,
+      weight=-5.0,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "command_name": "twist",
+        "air_time_soft_range": 0.10,
+        "huber_delta": 1.0,
+        "minimum_command": 0.06,
+        "warmup_seconds": 1.0,
+        "min_air_time": 0.08,
+      },
+    ),
+    # Gentle clearance/slip shaping + Gait/* TensorBoard diagnostics (no single-leg cheat).
     "gait": RewardTermCfg(
       func=GaitReward,
       weight=1.0,
       params={
-        "clearance_weight": 20.0,
-        "swing_height_weight": 0.8,
-        "slip_weight": 4.0,
-        "air_time_weight": 2.0,
-        "single_support_weight": 1.5,
-        "double_stance_weight": 1.5,
+        "clearance_weight": 10.0,
+        "swing_height_weight": 0.4,
+        "slip_weight": 2.0,
+        "air_time_weight": 1.0,
+        "single_support_weight": 0.0,
+        "double_stance_weight": 0.0,
         "air_time_min_s": 0.14,
         "target_height_m": 0.06,
         "command_threshold_m_s": 0.05,
-      },
-    ),
-    "mode_symmetry": RewardTermCfg(
-      func=feet_mode_symmetry,
-      weight=1.0,
-      params={
-        "sensor_name": "feet_ground_contact",
-        "command_threshold": 0.05,
       },
     ),
     "foot_distance": RewardTermCfg(
@@ -242,7 +359,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,
-      weight=-3.0,
+      weight=-1.5,
       params={
         "sensor_name": "feet_ground_contact",
         "asset_cfg": SceneEntityCfg("robot", site_names=("left_foot", "right_foot")),
