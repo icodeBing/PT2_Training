@@ -119,6 +119,19 @@ class TestPt2Settle(unittest.TestCase):
     self.assertLess(swing_r[0].item(), swing_r[1].item())
     self.assertLess(air_r[0].item(), 0.0)
     self.assertGreater(air_r[1].item(), 0.0)
+    # Verify no flat deadzone below 0.04 s (0.01 s should be penalized more than 0.03 s).
+    _, _, _, air_tiny, _, _, _ = gait_terms(
+      target,
+      foot_vel,
+      clearance,
+      sole_speed,
+      contact,
+      peaks,
+      first_contact,
+      last_air_time=torch.tensor([[0.01, 0.0], [0.03, 0.0]]),
+      root_velocity=root_vel,
+    )
+    self.assertLess(air_tiny[0].item(), air_tiny[1].item())
 
 
 if __name__ == "__main__":

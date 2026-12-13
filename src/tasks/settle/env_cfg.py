@@ -199,26 +199,29 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # Upper-body compliance & spring matching.
     "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.0),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
-    # Whole-body admittance velocity, balance, heading, and survival.
+    # Whole-body admittance velocity, balance, uprightness, heading, and survival.
     "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=1.0),
-    "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.0),
-    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.0),
+    "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
+    "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
+    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.5),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     # Per-joint variable posture (waist + 12 leg joints; leaves all 8 arm joints free).
     "lower_body_pose": RewardTermCfg(
       func=LowerBodyVariablePosture,
-      weight=1.0,
+      weight=1.5,
       params={"walking_threshold": 0.05},
     ),
-    # Omnidirectional dt-normalized gait shaping (anti-shuffling).
+    # Omnidirectional dt-normalized gait shaping (anti-shuffling + anti-dragging).
     "gait": RewardTermCfg(
       func=GaitReward,
       weight=1.0,
       params={
-        "clearance_weight": 15.0,
-        "swing_height_weight": 0.4,
-        "slip_weight": 2.0,
-        "air_time_weight": 1.0,
+        "clearance_weight": 20.0,
+        "swing_height_weight": 0.8,
+        "slip_weight": 4.0,
+        "air_time_weight": 2.0,
+        "single_support_weight": 1.5,
+        "double_stance_weight": 1.5,
         "air_time_min_s": 0.14,
         "target_height_m": 0.06,
         "command_threshold_m_s": 0.05,
@@ -226,7 +229,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "mode_symmetry": RewardTermCfg(
       func=feet_mode_symmetry,
-      weight=0.5,
+      weight=1.0,
       params={
         "sensor_name": "feet_ground_contact",
         "command_threshold": 0.05,
@@ -239,7 +242,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,
-      weight=-0.5,
+      weight=-3.0,
       params={
         "sensor_name": "feet_ground_contact",
         "asset_cfg": SceneEntityCfg("robot", site_names=("left_foot", "right_foot")),

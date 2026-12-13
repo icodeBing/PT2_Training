@@ -79,8 +79,13 @@ def balance_factor(env: ManagerBasedRlEnv) -> torch.Tensor:
   data = env.scene["robot"].data
   height_error = data.root_link_pos_w[:, 2] - data.default_root_state[:, 2]
   tilt = data.projected_gravity_b[:, :2].square().sum(dim=-1)
-  # PT2 standing height is 0.417 m -> 0.08 m height std matches ~0.14 m on 0.78 m robot.
-  return torch.exp(-height_error.square() / 0.08**2 - tilt / 0.35**2)
+  # Tight tilt kernel (0.18 rad ~ 10 deg) prevents leaning forward to be dragged.
+  return torch.exp(-height_error.square() / 0.07**2 - tilt / 0.18**2)
+
+
+def base_orientation_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Direct squared tilt penalty to keep PT2 torso upright under external pull."""
+  return env.scene["robot"].data.projected_gravity_b[:, :2].square().sum(dim=-1)
 
 
 def low_root_height(env: ManagerBasedRlEnv, minimum_fraction: float) -> torch.Tensor:
@@ -163,7 +168,7 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
     err / 0.20, torch.zeros_like(err), reduction="none"
   )
   stall = (1.0 - progress).clamp(0.0, 2.0)
-  rest = torch.exp(-velocity.square().sum(dim=-1) / 0.08**2)
+  rest = 2.0 * torch.exp(-velocity.square().sum(dim=-1) / 0.05**2)
   logs = env.extras["log"]
   logs["Settle/moving_error_m_s"] = (err * moving).sum() / moving.sum().clamp_min(1)
   logs["Settle/rest_speed_m_s"] = (velocity.norm(dim=-1) * ~moving).sum() / (

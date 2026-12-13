@@ -18,7 +18,8 @@ if str(REPO_ROOT) not in sys.path:
 
 
 def _set_gpu_from_cli() -> None:
-  """Set CUDA_VISIBLE_DEVICES before importing Warp/mjlab."""
+  """Set CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES before importing Warp/mjlab."""
+  os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
   for idx, arg in enumerate(sys.argv[1:]):
     if arg == "--gpu-id" and idx + 1 < len(sys.argv[1:]):
       os.environ["CUDA_VISIBLE_DEVICES"] = sys.argv[idx + 2]

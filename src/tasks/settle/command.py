@@ -69,21 +69,21 @@ class SettleCommandCfg(CommandTermCfg):
   # Event duration is replaced by the sum of its sampled ramp/hold phases.
   resampling_time_range: tuple[float, float] = (1.0, 1.0)
   debug_vis: bool = True
-  # PT2 elbow torque limit is 6 Nm (lever ~0.17 m -> ~35 N max static force).
-  safe_range: tuple[float, float] = (3.0, 10.0)
+  # Tuned to PT2's 21.2 kg mass (~18.7 Nm static tipping torque limit).
+  safe_range: tuple[float, float] = (2.5, 8.0)
   ramp_range_s: tuple[float, float] = (0.8, 2.0)
   hold_range_s: tuple[float, float] = (6.0, 18.0)
-  spring_stiffness_range: tuple[float, float] = (5.0, 180.0)
-  constant_probability: float = 0.5
-  max_load: float = 35.0
+  spring_stiffness_range: tuple[float, float] = (5.0, 140.0)
+  constant_probability: float = 0.65
+  max_load: float = 22.0
   # Steady-state v_ref = excess_force / body_damping.
-  # With excess in [2, 15] N and damping=30, v_ref spans [0.067, 0.50] m/s.
-  body_damping: float = 30.0
-  body_vel_limit: float = 0.65
+  # With excess in [2, 10] N and damping=22, v_ref spans [0.09, 0.45] m/s.
+  body_damping: float = 22.0
+  body_vel_limit: float = 0.60
   curriculum_steps: int = 0
   # Deterministic horizontal wrench for play/validation, with zero load after hold.
   test_force_xy: tuple[float, float] | None = None
-  test_safe: float = 10.0
+  test_safe: float = 8.0
   test_point: int = 0
   test_delay_s: float = 2.0
   test_hold_s: float = 8.0
@@ -219,11 +219,11 @@ class SettleCommand(CommandTerm):
     side = torch.randint(0, 2, (n, 1), device=self.device)
     point_id = torch.arange(_NUM_POINTS, device=self.device)[None, :]
     mask = torch.where(
-      category < 0.8,
-      ((category >= 0.2) & (point_id == side)) | ((category >= 0.6) & (point_id < 2)),
+      category < 0.82,
+      ((category >= 0.12) & (point_id == side)) | ((category >= 0.60) & (point_id < 2)),
       torch.rand(n, _NUM_POINTS, device=self.device) < 0.5,
     )
-    mask |= (category >= 0.8) & ~mask.any(dim=-1, keepdim=True) & (point_id == side)
+    mask |= (category >= 0.82) & ~mask.any(dim=-1, keepdim=True) & (point_id == side)
     self.mask[env_ids] = mask
     safe = self._uniform((n, 1), cfg.safe_range)
     self.safe[env_ids] = safe
@@ -240,12 +240,12 @@ class SettleCommand(CommandTerm):
       )
     regime = torch.rand(n, 1, device=self.device)
     newtons = torch.where(
-      regime < 0.25,
+      regime < 0.20,
       safe * self._uniform((n, 1), (0.2, 0.9)),
       torch.where(
-        regime < 0.50,
+        regime < 0.35,
         safe * self._uniform((n, 1), (0.9, 1.1)),
-        safe + curriculum * self._uniform((n, 1), (1.5, 14.0)),
+        safe + curriculum * self._uniform((n, 1), (2.0, 10.0)),
       ),
     )
     azimuth = self._uniform((n, 1), (-math.pi, math.pi))
@@ -534,10 +534,10 @@ class SettleCommand(CommandTerm):
       )
       safe_slider = server.gui.add_slider(
         "Safe Threshold (N)",
-        min=3.0,
-        max=10.0,
+        min=2.5,
+        max=8.0,
         step=0.5,
-        initial_value=float(min(10.0, max(3.0, cfg.test_safe))),
+        initial_value=float(min(8.0, max(2.5, cfg.test_safe))),
       )
       body_dropdown = server.gui.add_dropdown(
         "Force Body",
@@ -546,13 +546,13 @@ class SettleCommand(CommandTerm):
       )
       presets: dict[str, tuple[str, float, float, float]] = {
         "0 N": ("stable", 0.0, 0.0, 0.0),
-        "+X 6N": ("stable", 6.0, 0.0, 0.0),
-        "+X 18N": ("stable", 18.0, 0.0, 0.0),
-        "-X 18N": ("stable", 18.0, 180.0, 0.0),
-        "+Y 18N": ("stable", 18.0, 90.0, 0.0),
-        "-Y 18N": ("stable", 18.0, -90.0, 0.0),
-        "+Z 10N": ("stable", 10.0, 0.0, 90.0),
-        "-Z 10N": ("stable", 10.0, 0.0, -90.0),
+        "+X 5N": ("stable", 5.0, 0.0, 0.0),
+        "+X 14N": ("stable", 14.0, 0.0, 0.0),
+        "-X 14N": ("stable", 14.0, 180.0, 0.0),
+        "+Y 14N": ("stable", 14.0, 90.0, 0.0),
+        "-Y 14N": ("stable", 14.0, -90.0, 0.0),
+        "+Z 8N": ("stable", 8.0, 0.0, 90.0),
+        "-Z 8N": ("stable", 8.0, 0.0, -90.0),
       }
       quick_buttons = server.gui.add_button_group(
         "Quick Force",

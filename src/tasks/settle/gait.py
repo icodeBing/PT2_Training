@@ -226,19 +226,21 @@ def gait_terms(
   )
   next_peaks = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
 
-  # Bidirectional touchdown air-time gating: penalize < air_time_min shuffling, reward >= min.
+  # Bidirectional touchdown air-time gating without a lower flat deadzone,
+  # so even tiny steps (0.01s -> 0.05s -> 0.14s) receive a clean positive gradient.
+  if root_velocity is not None:
+    direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+    root_fwd = (root_velocity * direction).sum(dim=-1)
+    fwd_progress = (root_fwd / target_speed.clamp_min(command_threshold)).clamp(
+      0.0, 1.0
+    )
+  else:
+    fwd_progress = torch.ones_like(active)
+
   if last_air_time is not None:
-    air_delta = (last_air_time - air_time_min).clamp(-0.10, 0.12) * first_contact.to(
+    air_delta = (last_air_time - air_time_min).clamp(-air_time_min, 0.15) * first_contact.to(
       clearance.dtype
     )
-    if root_velocity is not None:
-      direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
-      root_fwd = (root_velocity * direction).sum(dim=-1)
-      fwd_progress = (root_fwd / target_speed.clamp_min(command_threshold)).clamp(
-        0.0, 1.0
-      )
-    else:
-      fwd_progress = torch.ones_like(active)
     air_time = (
       air_delta.clamp_min(0.0).sum(dim=-1) * fwd_progress
       + air_delta.clamp_max(0.0).sum(dim=-1)
@@ -280,10 +282,12 @@ class GaitReward:
     self,
     env: ManagerBasedRlEnv,
     *,
-    clearance_weight: float = 15.0,
-    swing_height_weight: float = 0.4,
-    slip_weight: float = 2.0,
-    air_time_weight: float = 1.0,
+    clearance_weight: float = 20.0,
+    swing_height_weight: float = 0.8,
+    slip_weight: float = 4.0,
+    air_time_weight: float = 2.0,
+    single_support_weight: float = 1.5,
+    double_stance_weight: float = 1.5,
     air_time_min_s: float = 0.14,
     target_height_m: float = 0.06,
     command_threshold_m_s: float = 0.05,
@@ -296,6 +300,7 @@ class GaitReward:
     sensor = self.feet.sensor
     first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
     last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
+    root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     (
       clearance_r,
       swing_height_r,
@@ -316,17 +321,35 @@ class GaitReward:
       target_height=target_height_m,
       last_air_time=last_air_time,
       air_time_min=air_time_min_s,
-      root_velocity=self.term.robot.data.root_link_lin_vel_w[:, :2],
+      root_velocity=root_vel,
     )
     self.peak_heights = next_peaks
     # Compensate scale_rewards_by_dt=True so single-frame touchdown events are not shrunk 50x.
     swing_height_rate = swing_height_r / env.step_dt
     air_time_rate = air_time_r / env.step_dt
+
+    # Dense anti-dragging shaping: reward single-leg stance while moving forward,
+    # and penalize dragging both feet on the ground when commanded to walk.
+    target_speed = target.norm(dim=-1)
+    direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+    fwd_progress = (
+      (root_vel * direction).sum(dim=-1) / target_speed.clamp_min(command_threshold_m_s)
+    ).clamp(0.0, 1.0)
+    num_contacts = contact.sum(dim=-1)
+    single_support_r = (num_contacts == 1).to(clearance.dtype) * active_f * fwd_progress
+    double_stance_cost = (
+      (num_contacts == 2).to(clearance.dtype)
+      * active_f
+      * (sole_speed.mean(dim=-1) + 0.1)
+    )
+
     total = (
       clearance_weight * clearance_r
       + swing_height_weight * swing_height_rate
       + slip_weight * slip_r
       + air_time_weight * air_time_rate
+      + single_support_weight * single_support_r
+      - double_stance_weight * double_stance_cost
     )
 
     active = active_f > 0.0
