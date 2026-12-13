@@ -294,7 +294,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # toe-dragging and single-leg freezing by alternating stance/swing every ~0.4s).
     "gait_phase_contact": RewardTermCfg(
       func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
-      weight=2.5,
+      weight=15.0,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
