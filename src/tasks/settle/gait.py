@@ -1,0 +1,371 @@
+"""Lower-body gait and per-joint variable posture shaping for PT2 SETTLE."""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING, cast
+
+import mujoco
+import torch
+
+from src.tasks.settle.command import SettleCommand
+
+if TYPE_CHECKING:
+  from mjlab.envs import ManagerBasedRlEnv
+  from mjlab.managers.reward_manager import RewardTermCfg
+
+
+FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
+SOLE_GEOMS = tuple(
+  tuple(f"{side}_foot_collision_{i}" for i in range(7)) for side in ("left", "right")
+)
+
+# PT2 lower-body + waist posture tolerances (13 joints), leaving all 8 arm
+# joints unconstrained for upper-body compliance.
+PT2_LOWER_JOINT_PATTERN = r".*(waist|hip|knee|ankle).*"
+PT2_STD_STANDING = {r".*": 0.05}
+PT2_STD_WALKING = {
+  r".*hip_pitch.*": 0.40,
+  r".*hip_roll.*": 0.15,
+  r".*hip_yaw.*": 0.15,
+  r".*knee.*": 0.45,
+  r".*ankle_pitch.*": 0.20,
+  r".*ankle_roll.*": 0.10,
+  r".*waist_yaw.*": 0.15,
+}
+
+
+def sole_kinematics(
+  centers: torch.Tensor,
+  axes: torch.Tensor,
+  sizes: torch.Tensor,
+  foot_pos: torch.Tensor,
+  foot_lin_vel: torch.Tensor,
+  foot_ang_vel: torch.Tensor,
+  ground_z: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Find the lowest capsule surface per foot and estimate horizontal velocity near it."""
+  radius, half_length = sizes.unbind(-1)
+  axis_z = axes[..., 2]
+  bottom_z = centers[..., 2] - half_length * axis_z.abs() - radius
+  sole_z = bottom_z.amin(-1)
+  offset = -half_length * (axis_z / 0.05).clamp(-1.0, 1.0)
+  lever = centers - foot_pos.unsqueeze(-2) + axes * offset.unsqueeze(-1)
+  lever[..., 2] -= radius
+  velocity = foot_lin_vel.unsqueeze(-2) + torch.cross(
+    foot_ang_vel.unsqueeze(-2).expand_as(lever), lever, dim=-1
+  )
+  near_ground = (1.0 - (bottom_z - sole_z.unsqueeze(-1)) / 0.005).clamp(0.0, 1.0)
+  speed_sq = velocity[..., :2].square().sum(-1)
+  sole_speed = (
+    (near_ground * speed_sq).sum(-1) / near_ground.sum(-1).clamp_min(1e-6)
+  ).sqrt()
+  return sole_z - ground_z, sole_speed
+
+
+class GaitFeet:
+  """Read PT2 foot capsule geometry, link velocity, and ground contact load."""
+
+  def __init__(self, env: ManagerBasedRlEnv):
+    self.env = env
+    self.robot = env.scene["robot"]
+    self.sensor = env.scene["feet_ground_contact"]
+    self.body_ids = [self.robot.body_names.index(name) for name in FEET]
+    self.sensor_ids = [self.sensor.primary_names.index(name) for name in FEET]
+    local_ids = [
+      [self.robot.geom_names.index(name) for name in foot] for foot in SOLE_GEOMS
+    ]
+    self.geom_ids = self.robot.indexing.geom_ids[
+      torch.tensor(local_ids, device=env.device)
+    ]
+    model = env.sim.mj_model
+    ids = self.geom_ids.cpu().numpy()
+    if not (model.geom_type[ids] == mujoco.mjtGeom.mjGEOM_CAPSULE).all():
+      raise ValueError("PT2 gait requires capsule collision geoms for both feet.")
+    self.geom_sizes = torch.as_tensor(
+      model.geom_size[ids, :2], dtype=torch.float32, device=env.device
+    )
+    self.body_weight = float(model.body_mass.sum() * abs(model.opt.gravity[2]))
+
+  def sample(
+    self,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    d, sim = self.robot.data, self.env.sim.data
+    foot_velocity = d.body_link_lin_vel_w[:, self.body_ids]
+    clearance, sole_speed = sole_kinematics(
+      sim.geom_xpos[:, self.geom_ids],
+      sim.geom_xmat[:, self.geom_ids][..., 2],
+      self.geom_sizes,
+      d.body_link_pos_w[:, self.body_ids],
+      foot_velocity,
+      d.body_link_ang_vel_w[:, self.body_ids],
+      self.env.scene.env_origins[:, 2:3],
+    )
+    sensor = self.sensor.data
+    normal_load = sensor.force[:, self.sensor_ids, 2].abs() / self.body_weight
+    contact = sensor.current_contact_time[:, self.sensor_ids] > 0.0
+    return clearance, sole_speed, normal_load, contact, foot_velocity
+
+
+def resolve_joint_stds(
+  joint_names: tuple[str, ...] | list[str], std_map: dict[str, float]
+) -> tuple[list[int], list[float]]:
+  ids, stds = [], []
+  for i, name in enumerate(joint_names):
+    if not re.match(PT2_LOWER_JOINT_PATTERN, name):
+      continue
+    matched = None
+    for pattern, val in std_map.items():
+      if re.match(pattern, name):
+        matched = float(val)
+        break
+    if matched is None:
+      raise ValueError(f"No posture std matched lower-body joint {name!r}")
+    ids.append(i)
+    stds.append(matched)
+  return ids, stds
+
+
+def variable_posture_reward(
+  joint_pos: torch.Tensor,
+  default_pos: torch.Tensor,
+  target_speed: torch.Tensor,
+  std_standing: torch.Tensor,
+  std_walking: torch.Tensor,
+  walking_threshold: float = 0.05,
+) -> torch.Tensor:
+  walking = (target_speed >= walking_threshold).to(joint_pos.dtype).reshape(-1, 1)
+  std = std_standing * (1.0 - walking) + std_walking * walking
+  err_sq = (joint_pos - default_pos).square()
+  return torch.exp(-(err_sq / std.square()).mean(dim=-1))
+
+
+class LowerBodyVariablePosture:
+  """Per-joint variable posture reward scoped to PT2 waist + legs (13 joints)."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    del cfg
+    self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
+    robot = env.scene["robot"]
+    ids, walk_stds = resolve_joint_stds(robot.joint_names, PT2_STD_WALKING)
+    _, stand_stds = resolve_joint_stds(robot.joint_names, PT2_STD_STANDING)
+    self.joint_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+    self.std_standing = torch.tensor(
+      stand_stds, device=env.device, dtype=torch.float32
+    ).unsqueeze(0)
+    self.std_walking = torch.tensor(
+      walk_stds, device=env.device, dtype=torch.float32
+    ).unsqueeze(0)
+
+  def __call__(
+    self, env: ManagerBasedRlEnv, walking_threshold: float = 0.05
+  ) -> torch.Tensor:
+    robot = env.scene["robot"]
+    target_speed = self.term.body_velocity.norm(dim=-1)
+    return variable_posture_reward(
+      robot.data.joint_pos[:, self.joint_ids],
+      robot.data.default_joint_pos[:, self.joint_ids],
+      target_speed,
+      self.std_standing,
+      self.std_walking,
+      walking_threshold,
+    )
+
+
+def gait_terms(
+  target: torch.Tensor,
+  foot_velocity: torch.Tensor,
+  clearance: torch.Tensor,
+  sole_speed: torch.Tensor,
+  contact: torch.Tensor,
+  peak_heights: torch.Tensor,
+  first_contact: torch.Tensor,
+  command_threshold: float = 0.05,
+  target_height: float = 0.06,
+  last_air_time: torch.Tensor | None = None,
+  air_time_min: float = 0.14,
+  root_velocity: torch.Tensor | None = None,
+) -> tuple[
+  torch.Tensor,
+  torch.Tensor,
+  torch.Tensor,
+  torch.Tensor,
+  torch.Tensor,
+  torch.Tensor,
+  torch.Tensor,
+]:
+  """Omnidirectional gait shaping: continuous clearance, peak height, slip, and air-time."""
+  target_speed = target.norm(dim=-1)
+  active = (target_speed > command_threshold).to(clearance.dtype)
+  height = clearance.clamp_min(0.0)
+
+  # Dense per-frame penalty for low-clearance horizontal foot motion (anti-shuffling).
+  vel_xy_norm = foot_velocity[..., :2].norm(dim=-1)
+  clearance_cost = (
+    (torch.abs(height - target_height) * vel_xy_norm).sum(dim=-1) * active
+  )
+
+  # Normalized touchdown peak height penalty (penalizes both shuffling and over-lifting).
+  in_air = ~contact
+  new_peaks = torch.where(in_air, torch.maximum(peak_heights, height), peak_heights)
+  swing_err = new_peaks / target_height - 1.0
+  swing_height_cost = (
+    (swing_err.square().clamp_max(4.0) * first_contact.to(clearance.dtype)).sum(dim=-1)
+    * active
+  )
+  next_peaks = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
+
+  # Bidirectional touchdown air-time gating: penalize < air_time_min shuffling, reward >= min.
+  if last_air_time is not None:
+    air_delta = (last_air_time - air_time_min).clamp(-0.10, 0.12) * first_contact.to(
+      clearance.dtype
+    )
+    if root_velocity is not None:
+      direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+      root_fwd = (root_velocity * direction).sum(dim=-1)
+      fwd_progress = (root_fwd / target_speed.clamp_min(command_threshold)).clamp(
+        0.0, 1.0
+      )
+    else:
+      fwd_progress = torch.ones_like(active)
+    air_time = (
+      air_delta.clamp_min(0.0).sum(dim=-1) * fwd_progress
+      + air_delta.clamp_max(0.0).sum(dim=-1)
+    ) * active
+  else:
+    air_time = torch.zeros_like(active)
+
+  slip_cost = (sole_speed.square() * contact.to(clearance.dtype)).sum(dim=-1) * active
+  return (
+    -clearance_cost,
+    -swing_height_cost,
+    -slip_cost,
+    air_time,
+    new_peaks,
+    next_peaks,
+    active,
+  )
+
+
+class GaitReward:
+  """dt-normalized omnidirectional gait bundle + physical gait diagnostics."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
+    if cfg.params["target_height_m"] <= 0.0:
+      raise ValueError("Gait target_height_m must be positive.")
+    self.feet = GaitFeet(env)
+    self.peak_heights = torch.zeros(
+      env.num_envs, 2, device=env.device, dtype=torch.float32
+    )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      self.peak_heights.zero_()
+    else:
+      self.peak_heights[env_ids] = 0.0
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    *,
+    clearance_weight: float = 15.0,
+    swing_height_weight: float = 0.4,
+    slip_weight: float = 2.0,
+    air_time_weight: float = 1.0,
+    air_time_min_s: float = 0.14,
+    target_height_m: float = 0.06,
+    command_threshold_m_s: float = 0.05,
+  ) -> torch.Tensor:
+    target = self.term.body_velocity
+    clearance, sole_speed, load, contact, foot_velocity = self.feet.sample()
+    just_reset = env.episode_length_buf <= 1
+    if just_reset.any():
+      self.peak_heights[just_reset] = 0.0
+    sensor = self.feet.sensor
+    first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
+    last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
+    (
+      clearance_r,
+      swing_height_r,
+      slip_r,
+      air_time_r,
+      peaks_at_step,
+      next_peaks,
+      active_f,
+    ) = gait_terms(
+      target,
+      foot_velocity,
+      clearance,
+      sole_speed,
+      contact,
+      self.peak_heights,
+      first_contact,
+      command_threshold=command_threshold_m_s,
+      target_height=target_height_m,
+      last_air_time=last_air_time,
+      air_time_min=air_time_min_s,
+      root_velocity=self.term.robot.data.root_link_lin_vel_w[:, :2],
+    )
+    self.peak_heights = next_peaks
+    # Compensate scale_rewards_by_dt=True so single-frame touchdown events are not shrunk 50x.
+    swing_height_rate = swing_height_r / env.step_dt
+    air_time_rate = air_time_r / env.step_dt
+    total = (
+      clearance_weight * clearance_r
+      + swing_height_weight * swing_height_rate
+      + slip_weight * slip_r
+      + air_time_weight * air_time_rate
+    )
+
+    active = active_f > 0.0
+    moving_count = active.sum().clamp_min(1)
+    support = ((load - 0.10) / 0.25).clamp(0.0, 1.0) * contact
+    bearing = (support >= 0.5) & active.unsqueeze(-1)
+    swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
+    moving_td = first_contact & active.unsqueeze(-1)
+    logs = env.extras["log"]
+    logs["Gait/moving_loaded_slip_m_s"] = (
+      sole_speed * bearing
+    ).sum() / bearing.sum().clamp_min(1)
+    logs["Gait/moving_swing_clearance_m"] = (
+      clearance.clamp_min(0.0) * swinging
+    ).sum() / swinging.sum().clamp_min(1)
+    logs["Gait/moving_single_support_fraction"] = (
+      (contact.sum(-1) == 1) & active
+    ).sum() / moving_count
+    logs["Gait/moving_touchdown_air_time_s"] = (
+      last_air_time * moving_td
+    ).sum() / moving_td.sum().clamp_min(1)
+    logs["Gait/moving_peak_height_m"] = (
+      peaks_at_step * moving_td
+    ).sum() / moving_td.sum().clamp_min(1)
+    return total
+
+
+def feet_mode_symmetry(
+  env: ManagerBasedRlEnv,
+  sensor_name: str = "feet_ground_contact",
+  command_threshold: float = 0.05,
+) -> torch.Tensor:
+  """Reward balanced left/right air-time and contact-time cadence while moving."""
+  term = cast(SettleCommand, env.command_manager.get_term("twist"))
+  moving = (term.body_velocity.norm(dim=-1) > command_threshold).float()
+  sensor = env.scene[sensor_name]
+  air = sensor.data.last_air_time
+  contact = sensor.data.last_contact_time
+  air_diff = (air[:, 0] - air[:, 1]).abs()
+  contact_diff = (contact[:, 0] - contact[:, 1]).abs()
+  return moving * torch.exp(-2.0 * (air_diff + contact_diff))
+
+
+def foot_distance_penalty(
+  env: ManagerBasedRlEnv,
+  min_distance: float = 0.15,
+) -> torch.Tensor:
+  """Penalize feet getting closer than min_distance (PT2 hip width is 0.198 m)."""
+  robot = env.scene["robot"]
+  foot_ids = [robot.body_names.index(name) for name in FEET]
+  pos = robot.data.body_link_pos_w[:, foot_ids, :2]
+  dist = (pos[:, 0] - pos[:, 1]).norm(dim=-1)
+  return (min_distance - dist).clamp_min(0.0).square()

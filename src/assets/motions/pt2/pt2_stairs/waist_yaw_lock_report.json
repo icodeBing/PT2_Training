@@ -1,0 +1,17 @@
+{
+  "waist_joint": "waist_yaw_joint",
+  "waist_value_rad": 0.0,
+  "waist_before_p2p_rad": 0.6694180369377136,
+  "waist_before_p2p_deg": 38.35482824646364,
+  "waist_after_p2p_rad": 0.0,
+  "waist_velocity_after_max_abs_rad_s": 0.0,
+  "max_other_joint_delta_rad": 0.0,
+  "max_lower_body_position_delta_m": 1.1855033771752194e-07,
+  "frames": 136,
+  "fps": 40.0,
+  "motion": "src/assets/motions/pt2/pt2_wide_gait_low_v2/B15_forward_only_stageii_low.npz",
+  "sha256_before": "5e5c448646ba8d8643be15b71b8eb5447a3d86a4437d4ddc4c8830edea152525",
+  "sha256_after": "fd8c67eb03441891ff1baf704b66404a8977b85773743e641048ad1aea0229fe",
+  "backup": "motion_backups/pt2_low_waist_yaw_20261021_101637/B15_forward_only_stageii_low.npz",
+  "written": "src/assets/motions/pt2/pt2_wide_gait_low_v2/B15_forward_only_stageii_low.npz"
+}

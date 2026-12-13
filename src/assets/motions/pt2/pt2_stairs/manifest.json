@@ -1,0 +1,112 @@
+{
+  "created_at": "2026-10-16T16:48:36.468838+08:00",
+  "dataset": "pt2_wide_gait_low_v2",
+  "composition": "9 full-gait widened clips plus the latest half-stride heel/toe low clip",
+  "joint_schema": {
+    "joint_dim": 21,
+    "removed_joint": "head_pitch_joint",
+    "head_body": "head_pitch_link welded to waist_yaw_link"
+  },
+  "width_metric": "Signed ankle-link separation projected onto base heading lateral axis",
+  "files": [
+    {
+      "file": "B10_-__Walk_turn_left_45_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B10_-__Walk_turn_left_45_stageii.npz",
+      "sha256": "e62fe1e307e2d73b226ff4eb9e39215ca50a5b22a77c02bfc643df145105b3fd",
+      "frames": 299,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.881348454868057,
+      "median_lateral_ankle_width_cm": 20.971116801537587
+    },
+    {
+      "file": "B10_walk_turn_right_45_mirrored_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B10_walk_turn_right_45_mirrored_stageii.npz",
+      "sha256": "a81adea873b67394f5b0ee986bfda59bfa368f27d887f698353b7127c97de7a3",
+      "frames": 299,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.878941020457706,
+      "median_lateral_ankle_width_cm": 20.936822503013286
+    },
+    {
+      "file": "B13_-__Walk_turn_right_90_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B13_-__Walk_turn_right_90_stageii.npz",
+      "sha256": "769a8e71969951194d0271e6435a2f3bf1ed79f26d458cb4ff4ff475f05c1df0",
+      "frames": 281,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.86295201635464,
+      "median_lateral_ankle_width_cm": 21.838418144286937
+    },
+    {
+      "file": "B14_-__Walk_turn_right_45_t2_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B14_-__Walk_turn_right_45_t2_stageii.npz",
+      "sha256": "9792ac8a850c9618e4428d9101a185e17a3ea7215f91722e1626b4ead6f11023",
+      "frames": 290,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.86768892902697,
+      "median_lateral_ankle_width_cm": 22.068188013711804
+    },
+    {
+      "file": "B15_-__Walk_turn_around_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B15_-__Walk_turn_around_stageii.npz",
+      "sha256": "521a915afe634df2d31ef603a576f183b8dd436717e106f6ea41869d54862b4c",
+      "frames": 375,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.84987867696895,
+      "median_lateral_ankle_width_cm": 22.81078613026602
+    },
+    {
+      "file": "B15_forward_only_rebased_xy_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B15_forward_only_rebased_xy_stageii.npz",
+      "sha256": "bf2374bdfa559d803c0478d6ec6b168408303a05031f3c0a767bf92721edb7fd",
+      "frames": 136,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.866430787554123,
+      "median_lateral_ankle_width_cm": 20.72648036268608
+    },
+    {
+      "file": "B15_forward_only_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B15_forward_only_stageii.npz",
+      "sha256": "e64be3f55779815aaa093ca7cdbaa29d4352fe0847f1f9c3df87ad9cc2295b7a",
+      "frames": 136,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.866434064043464,
+      "median_lateral_ankle_width_cm": 20.726475550722554
+    },
+    {
+      "file": "B15_forward_only_stageii_low.npz",
+      "source": "motion_previews/pt2_half_stride_heel_roll_v2/B15_forward_only_stageii_low.npz",
+      "sha256": "e926703143edf27128bb8679df3ab168980ef0ded3370f0cc86bd0221fbbe28b",
+      "frames": 136,
+      "fps": 40.0,
+      "min_lateral_ankle_width_cm": 20.935497222780615,
+      "median_lateral_ankle_width_cm": 21.88068991288163,
+      "waist_link_pose_lock": {
+        "world_heading_deg": 89.54501994076958,
+        "fixed_roll_deg": 1.3864759954591725,
+        "fixed_pitch_deg": 6.464846983644733,
+        "before_orientation_p2p_deg": 0.0,
+        "after_orientation_p2p_deg": 0.0,
+        "leg_ik_retuned": true
+      }
+    },
+    {
+      "file": "B9_-__Walk_turn_left_90_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B9_-__Walk_turn_left_90_stageii.npz",
+      "sha256": "4fb21d18384d3347a2dfe4e9f772c5c9ee5ccc82c7c2d4730c484a36286f66f9",
+      "frames": 252,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.877694176942978,
+      "median_lateral_ankle_width_cm": 21.02166722071637
+    },
+    {
+      "file": "B9_walk_turn_right_90_mirrored_stageii.npz",
+      "source": "motion_previews/pt2_full_gait_repair_staging/B9_walk_turn_right_90_mirrored_stageii.npz",
+      "sha256": "260d7402a7a47079c949a92c9626538f4c23d112937cd7fc12a8b7907bab9500",
+      "frames": 252,
+      "fps": 50.0,
+      "min_lateral_ankle_width_cm": 17.87913858840523,
+      "median_lateral_ankle_width_cm": 21.17626058915065
+    }
+  ],
+  "modified_at": "2026-10-21T10:33:39+08:00"
+}

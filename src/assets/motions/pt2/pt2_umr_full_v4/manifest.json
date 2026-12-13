@@ -1,0 +1,422 @@
+[
+  {
+    "file": "127_04_stageii.npz",
+    "source_sha256": "5c6b264b3fc63ae157dcf90f615282ff0531e37ee5653c35544548d4ceec270a",
+    "straight_ranges": [
+      [
+        280,
+        371
+      ]
+    ],
+    "v4_references": [
+      "127_04_run_straight.npz"
+    ],
+    "max_shoulder_offset_deg": 0.0,
+    "source_frames": 371,
+    "fps": 50.0,
+    "edited_frames": 89,
+    "original_heading_range_deg": 46.264,
+    "original_knee_step_deg": 7.916,
+    "result_knee_step_deg": 6.971,
+    "original_knee_second_diff_deg": 3.009,
+    "result_knee_second_diff_deg": 1.873,
+    "minimum_sole_m": 0.000698,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "127_06_stageii.npz",
+    "source_sha256": "cd7d2a1247d15a4dc990a91506174cf6e8ad8c87a509063677afd18f1caa78ca",
+    "straight_ranges": [
+      [
+        5,
+        143
+      ]
+    ],
+    "v4_references": [
+      "127_06_run_straight.npz"
+    ],
+    "max_shoulder_offset_deg": 0.0,
+    "source_frames": 143,
+    "fps": 50.0,
+    "edited_frames": 136,
+    "original_heading_range_deg": 37.17,
+    "original_knee_step_deg": 8.095,
+    "result_knee_step_deg": 8.585,
+    "original_knee_second_diff_deg": 3.064,
+    "result_knee_second_diff_deg": 2.122,
+    "minimum_sole_m": 0.001998,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "A1_-_Stand_stageii.npz",
+    "source_frames": 299,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "dfd9559399cbb3d56d42b842f8424b7fb6736d7053c449698034da7346576a7c",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "B10_-__Walk_turn_left_45_stageii.npz",
+    "source_sha256": "e07e62df838b328fcc8b082ed3ca28863558f57faefa5f7e60db76efe170a2be",
+    "straight_ranges": [
+      [
+        100,
+        286
+      ],
+      [
+        368,
+        551
+      ]
+    ],
+    "v4_references": [
+      "B10_straight_before_turn.npz",
+      "B10_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 2.154,
+    "source_frames": 597,
+    "fps": 50.0,
+    "edited_frames": 365,
+    "original_heading_range_deg": 73.031,
+    "original_knee_step_deg": 4.832,
+    "result_knee_step_deg": 5.755,
+    "original_knee_second_diff_deg": 1.675,
+    "result_knee_second_diff_deg": 1.426,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B10_walk_turn_right_45_mirrored_stageii.npz",
+    "source_sha256": "7f2d37451459870afe5aa9a068eabff460fbbcad5144e874b032455ea310d288",
+    "straight_ranges": [
+      [
+        100,
+        286
+      ],
+      [
+        368,
+        551
+      ]
+    ],
+    "v4_references": [
+      "B10_straight_before_turn.npz",
+      "B10_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 2.687,
+    "source_frames": 597,
+    "fps": 50.0,
+    "edited_frames": 365,
+    "original_heading_range_deg": 72.669,
+    "original_knee_step_deg": 4.582,
+    "result_knee_step_deg": 5.755,
+    "original_knee_second_diff_deg": 1.689,
+    "result_knee_second_diff_deg": 1.318,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B13_-__Walk_turn_right_90_stageii.npz",
+    "source_sha256": "eb2f1b64fa43ea0f41d62ee5a1bc78b7265298774ed352d422c2afe4134b7ac3",
+    "straight_ranges": [
+      [
+        70,
+        233
+      ],
+      [
+        297,
+        561
+      ]
+    ],
+    "v4_references": [
+      "B13_straight_before_turn.npz",
+      "B13_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 2.62,
+    "source_frames": 561,
+    "fps": 50.0,
+    "edited_frames": 423,
+    "original_heading_range_deg": 121.869,
+    "original_knee_step_deg": 3.95,
+    "result_knee_step_deg": 4.83,
+    "original_knee_second_diff_deg": 1.349,
+    "result_knee_second_diff_deg": 1.469,
+    "minimum_sole_m": 0.0015,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B14_-__Walk_turn_right_45_t2_stageii.npz",
+    "source_sha256": "c8de0adf4b94472a988b4ac0bd0b38e7b1621511757d822862e1d9546080c4ab",
+    "straight_ranges": [
+      [
+        99,
+        302
+      ],
+      [
+        397,
+        579
+      ]
+    ],
+    "v4_references": [
+      "B14_straight_before_turn.npz",
+      "B14_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 1.962,
+    "source_frames": 579,
+    "fps": 50.0,
+    "edited_frames": 381,
+    "original_heading_range_deg": 79.032,
+    "original_knee_step_deg": 4.229,
+    "result_knee_step_deg": 5.145,
+    "original_knee_second_diff_deg": 1.654,
+    "result_knee_second_diff_deg": 1.594,
+    "minimum_sole_m": 0.001063,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B15_-__Walk_turn_around_stageii.npz",
+    "source_sha256": "2562651fe29e262068dcf95abe54d8bf62318fdfbb6bf553ee96c00537eb9223",
+    "straight_ranges": [
+      [
+        76,
+        271
+      ],
+      [
+        481,
+        751
+      ]
+    ],
+    "v4_references": [
+      "B15_forward_only_stageii.npz",
+      "B15_return_straight.npz"
+    ],
+    "max_shoulder_offset_deg": 1.539,
+    "source_frames": 751,
+    "fps": 50.0,
+    "edited_frames": 461,
+    "original_heading_range_deg": 212.591,
+    "original_knee_step_deg": 5.039,
+    "result_knee_step_deg": 6.071,
+    "original_knee_second_diff_deg": 1.616,
+    "result_knee_second_diff_deg": 1.63,
+    "minimum_sole_m": 0.00081,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B15_forward_only_rebased_xy_stageii.npz",
+    "source_sha256": "58e031fda62c0d03aa8f5d3cb4732ce1634aaf5456aadd4cbc5955b20b15e97f",
+    "straight_ranges": [
+      [
+        76,
+        271
+      ]
+    ],
+    "v4_references": [
+      "B15_forward_only_stageii.npz"
+    ],
+    "max_shoulder_offset_deg": 1.555,
+    "source_frames": 271,
+    "fps": 50.0,
+    "edited_frames": 193,
+    "original_heading_range_deg": 28.536,
+    "original_knee_step_deg": 3.686,
+    "result_knee_step_deg": 4.397,
+    "original_knee_second_diff_deg": 1.433,
+    "result_knee_second_diff_deg": 0.983,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B15_forward_only_stageii.npz",
+    "source_sha256": "d3cb57daca5e6cad31bd7d3e31ebc2b29c54ed1987164ff449df417d9ac0e852",
+    "straight_ranges": [
+      [
+        76,
+        271
+      ]
+    ],
+    "v4_references": [
+      "B15_forward_only_stageii.npz"
+    ],
+    "max_shoulder_offset_deg": 1.555,
+    "source_frames": 271,
+    "fps": 50.0,
+    "edited_frames": 193,
+    "original_heading_range_deg": 28.536,
+    "original_knee_step_deg": 3.686,
+    "result_knee_step_deg": 4.397,
+    "original_knee_second_diff_deg": 1.433,
+    "result_knee_second_diff_deg": 0.983,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B9_-__Walk_turn_left_90_stageii.npz",
+    "source_sha256": "a5e5c8d933391f0cca457047950cea098c83929d5c26186cc9ccdb1cd5283934",
+    "straight_ranges": [
+      [
+        62,
+        225
+      ],
+      [
+        335,
+        503
+      ]
+    ],
+    "v4_references": [
+      "B9_straight_before_turn.npz",
+      "B9_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 1.434,
+    "source_frames": 503,
+    "fps": 50.0,
+    "edited_frames": 327,
+    "original_heading_range_deg": 121.176,
+    "original_knee_step_deg": 4.908,
+    "result_knee_step_deg": 5.496,
+    "original_knee_second_diff_deg": 2.088,
+    "result_knee_second_diff_deg": 2.088,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "B9_walk_turn_right_90_mirrored_stageii.npz",
+    "source_sha256": "2ab028bfa6ec121d456b14c80d933b5558baa6c49df51f34b64e65622f91cdd7",
+    "straight_ranges": [
+      [
+        62,
+        225
+      ],
+      [
+        335,
+        503
+      ]
+    ],
+    "v4_references": [
+      "B9_straight_before_turn.npz",
+      "B9_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 1.704,
+    "source_frames": 503,
+    "fps": 50.0,
+    "edited_frames": 327,
+    "original_heading_range_deg": 122.222,
+    "original_knee_step_deg": 4.59,
+    "result_knee_step_deg": 5.394,
+    "original_knee_second_diff_deg": 1.666,
+    "result_knee_second_diff_deg": 1.666,
+    "minimum_sole_m": 0.0005,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "C12_-_run_turn_left_45_stageii.npz",
+    "source_sha256": "4fdf80a0b29353d829ef5f3cff1c51acea947e2c579385617cdb748023d5af26",
+    "straight_ranges": [
+      [
+        1,
+        80
+      ],
+      [
+        142,
+        211
+      ]
+    ],
+    "v4_references": [
+      "C12_run_straight_before_turn.npz",
+      "C12_run_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 2.127,
+    "source_frames": 219,
+    "fps": 50.0,
+    "edited_frames": 144,
+    "original_heading_range_deg": 74.698,
+    "original_knee_step_deg": 8.738,
+    "result_knee_step_deg": 9.833,
+    "original_knee_second_diff_deg": 4.007,
+    "result_knee_second_diff_deg": 4.007,
+    "minimum_sole_m": 0.001116,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "C17_-_run_change_direction_stageii.npz",
+    "source_sha256": "5763397e0faf4d25a254dc88ad6b1a47199d3984e3e46c84ec5381ad3bd63666",
+    "straight_ranges": [
+      [
+        10,
+        113
+      ],
+      [
+        183,
+        305
+      ]
+    ],
+    "v4_references": [
+      "C17_run_straight_before_turn.npz",
+      "C17_run_straight_after_turn.npz"
+    ],
+    "max_shoulder_offset_deg": 5.276,
+    "source_frames": 305,
+    "fps": 50.0,
+    "edited_frames": 221,
+    "original_heading_range_deg": 107.879,
+    "original_knee_step_deg": 8.752,
+    "result_knee_step_deg": 9.543,
+    "original_knee_second_diff_deg": 3.433,
+    "result_knee_second_diff_deg": 3.114,
+    "minimum_sole_m": 0.001457,
+    "processing": "complete_motion_with_straight_sections_refined"
+  },
+  {
+    "file": "backward_slow_small_step.npz",
+    "source_frames": 477,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "f84576a4ba60c32f31bf2d5314f8ca94a6d77e23c1723a9baf0456f68735a254",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "backward_turn_left_wide_arc.npz",
+    "source_frames": 560,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "a8cea4ce8c1dd4287500a07caeee6d9c2134eb508881ccef2388c05d845d1edc",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "e1_side_l.npz",
+    "source_frames": 1022,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "53d98e6d29313e8aff20ac3b162f0147b092d5f466dd288e415c3b9df213bedd",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "e1_side_r.npz",
+    "source_frames": 878,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "62832bb0b18923bc27855c56e65b595bbe7150970ef22cd165130d1557ecaf09",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "e1_turn_l.npz",
+    "source_frames": 974,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "845b76ea5e29311e736ef124fe889460f2672dd90f4717883ba5f50beb16fca0",
+    "processing": "byte_identical_source_copy"
+  },
+  {
+    "file": "e1_turn_r.npz",
+    "source_frames": 867,
+    "fps": 50.0,
+    "edited_frames": 0,
+    "straight_ranges": [],
+    "source_sha256": "ab397403b1d9c46208393127b6d102ecb28ded272325d42387c0e585dff2de11",
+    "processing": "byte_identical_source_copy"
+  }
+]

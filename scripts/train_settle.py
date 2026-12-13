@@ -1,0 +1,200 @@
+"""Train PT2 SETTLE threshold following in three consecutive stages (teacher -> adapt -> finetune)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import cast
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+  sys.path.insert(0, str(REPO_ROOT))
+
+
+def _set_gpu_from_cli() -> None:
+  """Set CUDA_VISIBLE_DEVICES before importing Warp/mjlab."""
+  for idx, arg in enumerate(sys.argv[1:]):
+    if arg == "--gpu-id" and idx + 1 < len(sys.argv[1:]):
+      os.environ["CUDA_VISIBLE_DEVICES"] = sys.argv[idx + 2]
+      return
+    if arg.startswith("--gpu-id="):
+      os.environ["CUDA_VISIBLE_DEVICES"] = arg.split("=", 1)[1]
+      return
+
+
+_set_gpu_from_cli()
+
+from _mjlab_compat import patch_warp_context_for_mjlab
+
+patch_warp_context_for_mjlab()
+
+import torch
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.rl import RslRlVecEnvWrapper
+from mjlab.utils.os import dump_yaml
+from mjlab.utils.torch import configure_torch_backends
+
+from src.tasks.settle.command import SettleCommandCfg
+from src.tasks.settle.env_cfg import pt2_settle_env_cfg
+from src.tasks.settle.rl import (
+  STAGES,
+  SettleRunner,
+  Stage,
+  pt2_settle_ppo_cfg,
+)
+
+
+def checkpoint_stage(path: Path) -> Stage:
+  checkpoint = torch.load(path, weights_only=False, map_location="cpu")
+  stage = (checkpoint.get("infos") or {}).get("settle_stage")
+  if stage not in STAGES:
+    raise ValueError(f"{path} is missing the PT2 settle stage metadata")
+  return stage
+
+
+def launch_tensorboard(log_root: Path, port: int, host: str) -> subprocess.Popen | None:
+  tb_bin = shutil.which("tensorboard")
+  cmd = (
+    [tb_bin, "--logdir", str(log_root), "--port", str(port), "--host", host]
+    if tb_bin
+    else [sys.executable, "-m", "tensorboard.main", "--logdir", str(log_root), "--port", str(port), "--host", host]
+  )
+  log_root.mkdir(parents=True, exist_ok=True)
+  tb_log_file = log_root / "tensorboard.log"
+  try:
+    tb_log = tb_log_file.open("a", encoding="utf-8")
+    proc = subprocess.Popen(cmd, stdout=tb_log, stderr=subprocess.STDOUT, start_new_session=True)
+  except OSError as exc:
+    print(f"[WARN] Failed to start TensorBoard: {exc}", flush=True)
+    return None
+  print(f"[INFO] TensorBoard URL: http://127.0.0.1:{port} (logdir={log_root})", flush=True)
+  return proc
+
+
+def train_stage(
+  stage: Stage,
+  args: argparse.Namespace,
+  run_dir: Path,
+  previous: Path | None,
+) -> Path:
+  stage_dir = run_dir / stage
+  stage_dir.mkdir(parents=True, exist_ok=True)
+  final = stage_dir / "checkpoint_final.pt"
+  if final.exists():
+    if checkpoint_stage(final) != stage:
+      raise ValueError(f"Wrong stage in {final}")
+    print(f"{stage} already completed: {final}", flush=True)
+    return final
+
+  cfg = pt2_settle_env_cfg()
+  cfg.scene.num_envs = args.num_envs
+  cfg.seed = args.seed + STAGES.index(stage)
+  rl_cfg = pt2_settle_ppo_cfg(stage)
+  rl_cfg.seed = cfg.seed
+  rl_cfg.max_iterations = getattr(args, f"{stage}_iters")
+  rl_cfg.save_interval = args.save_interval
+  if stage == "teacher":
+    command = cast(SettleCommandCfg, cfg.commands["twist"])
+    command.curriculum_steps = max(
+      1, rl_cfg.max_iterations * rl_cfg.num_steps_per_env // 4
+    )
+
+  snapshots = sorted(
+    stage_dir.glob("model_[0-9]*.pt"),
+    key=lambda path: int(path.stem.removeprefix("model_")),
+  )
+  if snapshots and checkpoint_stage(snapshots[-1]) != stage:
+    raise ValueError(f"Wrong stage in {snapshots[-1]}")
+  if not snapshots and stage != "teacher":
+    required = STAGES[STAGES.index(stage) - 1]
+    if previous is None or checkpoint_stage(previous) != required:
+      raise ValueError(f"{stage} needs a {required} checkpoint")
+
+  print(f"Starting PT2 SETTLE {stage} in {stage_dir}", flush=True)
+  env = RslRlVecEnvWrapper(
+    ManagerBasedRlEnv(cfg=cfg, device=args.device), clip_actions=rl_cfg.clip_actions
+  )
+  try:
+    dump_yaml(stage_dir / "env.yaml", asdict(cfg))
+    dump_yaml(stage_dir / "agent.yaml", asdict(rl_cfg))
+    runner = SettleRunner(
+      env, asdict(rl_cfg), log_dir=str(stage_dir), device=args.device
+    )
+    if snapshots:
+      runner.load(str(snapshots[-1]))
+      runner.current_learning_iteration += 1
+    elif previous is not None:
+      runner.load(str(previous), load_optimizer=False, stage_transfer=True)
+      env.unwrapped.common_step_counter = 0
+    remaining = rl_cfg.max_iterations - runner.current_learning_iteration
+    if remaining > 0:
+      runner.learn(remaining, init_at_random_ep_len=True)
+    else:
+      runner.current_learning_iteration -= 1
+    pending = final.with_suffix(".tmp")
+    runner.save(str(pending))
+    pending.replace(final)
+    print(f"{stage} checkpoint: {final}", flush=True)
+    return final
+  finally:
+    env.close()
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--stage", choices=("all", *STAGES), default="all")
+  parser.add_argument(
+    "--run-dir", type=Path, help="Reuse a run directory to continue training."
+  )
+  parser.add_argument(
+    "--checkpoint", type=Path, help="Previous stage checkpoint for adapt or finetune."
+  )
+  parser.add_argument("--gpu-id", type=str, default=None, help="Physical CUDA GPU id (e.g. 0).")
+  parser.add_argument("--device", default="cuda:0")
+  parser.add_argument("--num-envs", type=int, default=4096)
+  parser.add_argument("--seed", type=int, default=42)
+  parser.add_argument("--save-interval", type=int, default=500)
+  parser.add_argument("--teacher-iters", type=int, default=30_000)
+  parser.add_argument("--adapt-iters", type=int, default=10_000)
+  parser.add_argument("--finetune-iters", type=int, default=20_000)
+  parser.add_argument("--tensorboard", action="store_true", help="Launch TensorBoard.")
+  parser.add_argument("--tensorboard-port", type=int, default=6006)
+  parser.add_argument("--tensorboard-host", default="0.0.0.0")
+  args = parser.parse_args()
+  for name in (
+    "num_envs",
+    "save_interval",
+    "teacher_iters",
+    "adapt_iters",
+    "finetune_iters",
+  ):
+    if getattr(args, name) <= 0:
+      parser.error(f"--{name.replace('_', '-')} must be positive")
+  if args.checkpoint and args.stage in ("all", "teacher"):
+    parser.error("--checkpoint is only used when starting adapt or finetune separately")
+  if args.device.startswith("cuda") and not torch.cuda.is_available():
+    parser.error("CUDA is unavailable in this environment")
+  os.environ.setdefault("MUJOCO_GL", "egl")
+  configure_torch_backends()
+  run_dir = args.run_dir or Path("logs/rsl_rl/pt2_settle") / datetime.now().strftime(
+    "%Y-%m-%d_%H-%M-%S"
+  )
+  run_dir = run_dir.resolve()
+  if args.tensorboard:
+    launch_tensorboard(run_dir, args.tensorboard_port, args.tensorboard_host)
+  stages = STAGES if args.stage == "all" else (cast(Stage, args.stage),)
+  previous = args.checkpoint
+  if previous is None and stages[0] != "teacher":
+    previous = run_dir / STAGES[STAGES.index(stages[0]) - 1] / "checkpoint_final.pt"
+  for stage in stages:
+    previous = train_stage(stage, args, run_dir, previous)
+
+
+if __name__ == "__main__":
+  main()

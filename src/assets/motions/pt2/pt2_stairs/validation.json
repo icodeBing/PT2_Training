@@ -1,0 +1,9 @@
+{
+  "clips": 10,
+  "frames": 2456,
+  "joint_dim": 21,
+  "removed_joint": "head_pitch_joint",
+  "sha256_matches_pre_head_removal_sources": true,
+  "max_body_position_fk_error_m": 1.1640687258562821e-07,
+  "all_arrays_valid": true
+}

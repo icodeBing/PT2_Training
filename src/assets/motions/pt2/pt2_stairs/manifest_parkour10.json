@@ -1,0 +1,81 @@
+{
+  "dataset": "pt2_stairs",
+  "subset": "parkour10",
+  "created_at": "2026-10-25T12:50:25+08:00",
+  "composition": "4 CMU SMPL-X parkour clips retargeted to PT2 by UMR and exported for AMP training",
+  "joint_schema": {
+    "joint_dim": 21,
+    "removed_joint": "head_pitch_joint",
+    "head_body": "head_pitch_link welded to waist_yaw_link"
+  },
+  "body_schema": {
+    "body_dim": 23,
+    "order": "all PT2 bodies in MJCF order (base_link first)"
+  },
+  "conversion": {
+    "source_fps": 60.0,
+    "output_fps": 50.0,
+    "resample": "linear positions/joints + SLERP root quaternion",
+    "grounding": "global z shift so the lowest foot collision box is 5 mm above z=0",
+    "velocities": "np.gradient (edge_order=1) for joint/linear, centered SO(3) log for angular",
+    "robot_xml": "/home/wcc185012/RL/AMP-mjlab-new/src/assets/robots/pt2/xmls/pt2.xml"
+  },
+  "notes": [
+    "Existing clips in pt2_stairs were preserved; this manifest covers only the four new parkour10 clips.",
+    "All four files pass output/parkour10_pt2/validate_amp_npz.py and load with src.tasks.amp_loco.ampmotion_loader.MotionLoader."
+  ],
+  "files": [
+    {
+      "file": "114_08_stageii.npz",
+      "source_umr": "/home/wcc185012/RL/UMR/output/parkour10_pt2/pt2/114_08_stageii_pt2.npz",
+      "sha256": "c54c4800e68d87e671ec918c44ce760d54c9e8a981437743b9688b15ae45234d",
+      "frames": 670,
+      "fps": 50.0,
+      "duration_s": 13.38,
+      "source_fps": 60.0,
+      "min_foot_box_z": 0.005,
+      "target_clearance_m": 0.005,
+      "grounding_reference_m": -0.024077,
+      "grounding_dz_m": 0.029077
+    },
+    {
+      "file": "114_09_stageii.npz",
+      "source_umr": "/home/wcc185012/RL/UMR/output/parkour10_pt2/pt2/114_09_stageii_pt2.npz",
+      "sha256": "e44e2f1879be0eeff91d32c5ac9ea7c78825e2ed91cfabe1313f0551ceda7337",
+      "frames": 949,
+      "fps": 50.0,
+      "duration_s": 18.96,
+      "source_fps": 60.0,
+      "min_foot_box_z": 0.005,
+      "target_clearance_m": 0.005,
+      "grounding_reference_m": -0.022179,
+      "grounding_dz_m": 0.027179
+    },
+    {
+      "file": "36_01_stageii.npz",
+      "source_umr": "/home/wcc185012/RL/UMR/output/parkour10_pt2/pt2/36_01_stageii_pt2.npz",
+      "sha256": "d348fdb95037d9afa55d17e793106a5291d601abf3f8d97f76210f1a477c4a0b",
+      "frames": 232,
+      "fps": 50.0,
+      "duration_s": 4.62,
+      "source_fps": 60.0,
+      "min_foot_box_z": 0.005,
+      "target_clearance_m": 0.005,
+      "grounding_reference_m": -0.022902,
+      "grounding_dz_m": 0.027902
+    },
+    {
+      "file": "36_11_stageii.npz",
+      "source_umr": "/home/wcc185012/RL/UMR/output/parkour10_pt2/pt2/36_11_stageii_pt2.npz",
+      "sha256": "45b4490ec4866859e0ff636f5f68bbae58146065e78f53103c38cf361faea3d4",
+      "frames": 1736,
+      "fps": 50.0,
+      "duration_s": 34.7,
+      "source_fps": 60.0,
+      "min_foot_box_z": 0.005,
+      "target_clearance_m": 0.005,
+      "grounding_reference_m": -0.022742,
+      "grounding_dz_m": 0.027742
+    }
+  ]
+}

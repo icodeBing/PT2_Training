@@ -1,0 +1,21 @@
+{
+  "motion": "src/assets/motions/pt2/pt2_wide_gait_low_v2/B15_forward_only_stageii_low.npz",
+  "frames": 136,
+  "fps": 40.0,
+  "forward_path_heading_deg": 89.54501994076958,
+  "waist_link_yaw_target_deg": 89.54501994076958,
+  "waist_link_yaw_before_p2p_deg": 30.770736032996936,
+  "waist_link_yaw_after_p2p_deg": 1.341934287871222e-07,
+  "waist_link_yaw_max_error_deg": 2.5983289570285427e-07,
+  "waist_joint_min_deg": -13.468593691106136,
+  "waist_joint_max_deg": 17.207643041255565,
+  "waist_joint_p2p_deg": 30.676236732361698,
+  "waist_joint_velocity_max_abs_rad_s": 1.8012231588363647,
+  "max_foot_position_delta_mm": 6.0138718786057536e-05,
+  "max_foot_orientation_delta_deg": 4.517745487845101e-06,
+  "max_leg_joint_delta_rad": 0.0,
+  "sha256_before": "fd8c67eb03441891ff1baf704b66404a8977b85773743e641048ad1aea0229fe",
+  "sha256_after": "683d8c236dcebe60b64ac1928d674e328c3a0905ea0b7812a591004bd39ee601",
+  "backup": "motion_backups/pt2_low_waist_link_yaw_20261021_102341/B15_forward_only_stageii_low.npz",
+  "written": "src/assets/motions/pt2/pt2_wide_gait_low_v2/B15_forward_only_stageii_low.npz"
+}

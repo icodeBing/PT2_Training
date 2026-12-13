@@ -1,0 +1,7 @@
+include README.md VALIDATION.md requirements.txt EXTRACTION.json
+recursive-include src/assets *.npz *.xml *.STL *.stl *.obj *.json *.md
+recursive-include src/tasks *.md
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include rsl_rl/licenses *.txt
+global-exclude __pycache__ *.py[cod]
