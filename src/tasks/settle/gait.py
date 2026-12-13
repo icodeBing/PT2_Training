@@ -71,7 +71,18 @@ class GaitFeet:
     self.robot = env.scene["robot"]
     self.sensor = env.scene["feet_ground_contact"]
     self.body_ids = [self.robot.body_names.index(name) for name in FEET]
-    self.sensor_ids = [self.sensor.primary_names.index(name) for name in FEET]
+    primary_names = getattr(self.sensor, "primary_names", None)
+    if primary_names is None:
+      primary_names = [
+        slot.primary_name for slot in getattr(self.sensor, "_slots", ())
+      ]
+    primary_names = tuple(dict.fromkeys(primary_names))
+    if not primary_names:
+      # Fallback to robot body order matching FEET when slots do not expose names.
+      primary_names = tuple(
+        name for name in self.robot.body_names if name in FEET
+      )
+    self.sensor_ids = [primary_names.index(name) for name in FEET]
     local_ids = [
       [self.robot.geom_names.index(name) for name in foot] for foot in SOLE_GEOMS
     ]
