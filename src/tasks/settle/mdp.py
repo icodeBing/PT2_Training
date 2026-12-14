@@ -216,3 +216,63 @@ def foot_slip(
     speed * contact
   ).sum() / contact.sum().clamp_min(1)
   return (speed.square() * contact).sum(dim=-1)
+
+
+_LEFT_ARM_JOINTS = (
+  "left_shoulder_pitch_joint",
+  "left_shoulder_roll_joint",
+  "left_shoulder_yaw_joint",
+  "left_elbow_pitch_joint",
+)
+_RIGHT_ARM_JOINTS = (
+  "right_shoulder_pitch_joint",
+  "right_shoulder_roll_joint",
+  "right_shoulder_yaw_joint",
+  "right_elbow_pitch_joint",
+)
+
+
+def unloaded_arm_posture(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Hold unloaded arms near the default hanging pose; release immediately when pulled."""
+  term = settle(env)
+  robot = env.scene["robot"]
+  cache = getattr(env, "_settle_arm_joint_ids", None)
+  if cache is None:
+    left_ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _LEFT_ARM_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    right_ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _RIGHT_ARM_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    cache = (left_ids, right_ids)
+    env._settle_arm_joint_ids = cache
+  left_ids, right_ids = cache
+  q_err = robot.data.joint_pos - robot.data.default_joint_pos
+  left_err = q_err[:, left_ids].square().mean(dim=-1)
+  right_err = q_err[:, right_ids].square().mean(dim=-1)
+  offset_norm = term.offset.norm(dim=-1)
+  left_loaded = (
+    term.mask[:, 0] | term.mask[:, 2] | (offset_norm[:, 0] > 0.005) | (offset_norm[:, 2] > 0.005)
+  )
+  right_loaded = (
+    term.mask[:, 1] | term.mask[:, 3] | (offset_norm[:, 1] > 0.005) | (offset_norm[:, 3] > 0.005)
+  )
+  return (~left_loaded).float() * left_err + (~right_loaded).float() * right_err
+
+
+def arm_joint_vel_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Damp rapid arm flailing across all 8 arm joints without blocking slow compliance."""
+  robot = env.scene["robot"]
+  arm_ids = getattr(env, "_settle_all_arm_joint_ids", None)
+  if arm_ids is None:
+    arm_ids = torch.tensor(
+      [robot.joint_names.index(n) for n in (*_LEFT_ARM_JOINTS, *_RIGHT_ARM_JOINTS)],
+      device=env.device,
+      dtype=torch.long,
+    )
+    env._settle_all_arm_joint_ids = arm_ids
+  return robot.data.joint_vel[:, arm_ids].square().sum(dim=-1)

@@ -261,9 +261,11 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       sensor.history_length = cfg.decimation
 
   cfg.rewards = {
-    # Upper-body compliance & spring matching.
-    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.0),
+    # Upper-body compliance, spring matching, and anti-flailing arm regularization.
+    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=2.5),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
+    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-2.0),
+    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.02),
     # Whole-body admittance velocity, balance, uprightness, heading, and survival.
     "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=2.0),
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
@@ -273,7 +275,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=-3.0,
       params={"asset_cfg": SceneEntityCfg("robot", body_names=(PT2_ROOT_NAME,))},
     ),
-    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.5),
+    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=2.5),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     # Per-joint variable posture (waist + 12 leg joints; leaves all 8 arm joints free).
     "lower_body_pose": RewardTermCfg(
@@ -294,7 +296,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # toe-dragging and single-leg freezing by alternating stance/swing every ~0.4s).
     "gait_phase_contact": RewardTermCfg(
       func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
-      weight=15.0,
+      weight=6.5,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
