@@ -403,3 +403,80 @@ def foot_distance_penalty(
   pos = robot.data.body_link_pos_w[:, foot_ids, :2]
   dist = (pos[:, 0] - pos[:, 1]).norm(dim=-1)
   return (min_distance - dist).clamp_min(0.0).square()
+
+
+class SwingClearanceReward:
+  """Clean positive swing-foot lift reward + Gait/* diagnostics without conflicting penalties."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
+    if cfg.params.get("target_height_m", 0.055) <= 0.0:
+      raise ValueError("target_height_m must be positive.")
+    self.feet = GaitFeet(env)
+    self.peak_heights = torch.zeros(
+      env.num_envs, 2, device=env.device, dtype=torch.float32
+    )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      self.peak_heights.zero_()
+    else:
+      self.peak_heights[env_ids] = 0.0
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    *,
+    target_height_m: float = 0.055,
+    height_std_m: float = 0.025,
+    command_threshold_m_s: float = 0.05,
+  ) -> torch.Tensor:
+    target = self.term.body_velocity
+    target_speed = target.norm(dim=-1)
+    active = target_speed > command_threshold_m_s
+    clearance, sole_speed, load, contact, _ = self.feet.sample()
+    just_reset = env.episode_length_buf <= 1
+    if just_reset.any():
+      self.peak_heights[just_reset] = 0.0
+
+    height = clearance.clamp_min(0.0)
+    in_air = ~contact
+    new_peaks = torch.where(in_air, torch.maximum(self.peak_heights, height), self.peak_heights)
+    sensor = self.feet.sensor
+    first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
+    last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
+    self.peak_heights = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
+
+    # Reward lifting the swing foot cleanly toward target_height_m during single support.
+    swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
+    lift_score = torch.exp(-((height - target_height_m) / height_std_m).square())
+    # Gate by forward progress along target velocity so standing on one leg gets 0.
+    root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
+    direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+    fwd_progress = (
+      (root_vel * direction).sum(dim=-1) / target_speed.clamp_min(command_threshold_m_s)
+    ).clamp(0.0, 1.0)
+    reward = (lift_score * swinging.to(height.dtype)).sum(dim=-1) * fwd_progress
+
+    # Log physical gait diagnostics to TensorBoard.
+    moving_count = active.sum().clamp_min(1)
+    support = ((load - 0.10) / 0.25).clamp(0.0, 1.0) * contact
+    bearing = (support >= 0.5) & active.unsqueeze(-1)
+    moving_td = first_contact & active.unsqueeze(-1)
+    logs = env.extras["log"]
+    logs["Gait/moving_loaded_slip_m_s"] = (
+      sole_speed * bearing
+    ).sum() / bearing.sum().clamp_min(1)
+    logs["Gait/moving_swing_clearance_m"] = (
+      height * swinging
+    ).sum() / swinging.sum().clamp_min(1)
+    logs["Gait/moving_single_support_fraction"] = (
+      (contact.sum(-1) == 1) & active
+    ).sum() / moving_count
+    logs["Gait/moving_touchdown_air_time_s"] = (
+      last_air_time * moving_td
+    ).sum() / moving_td.sum().clamp_min(1)
+    logs["Gait/moving_peak_height_m"] = (
+      new_peaks * moving_td
+    ).sum() / moving_td.sum().clamp_min(1)
+    return reward

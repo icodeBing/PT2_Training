@@ -38,8 +38,8 @@ from src.tasks.amp_loco.config.pt2_gait.pt2_base.env_cfgs import (
 from src.tasks.settle import mdp
 from src.tasks.settle.command import SettleCommandCfg
 from src.tasks.settle.gait import (
-  GaitReward,
   LowerBodyVariablePosture,
+  SwingClearanceReward,
   foot_distance_penalty,
 )
 from src.tasks.velocity.mdp import AdaptiveGaitPhaseCfg
@@ -261,42 +261,11 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       sensor.history_length = cfg.decimation
 
   cfg.rewards = {
-    # Upper-body compliance, spring matching, and gentle anti-flailing arm regularization.
-    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.2),
-    "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
-    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-1.5),
-    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.005),
-    # Whole-body admittance velocity, balance, uprightness, heading, and survival.
+    # 1. Locomotion & phase-locked omnidirectional gait (dominant).
     "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=3.0),
-    "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
-    "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
-    "base_roll": RewardTermCfg(
-      func=amp_mdp.torso_roll_l2,
-      weight=-3.0,
-      params={"asset_cfg": SceneEntityCfg("robot", body_names=(PT2_ROOT_NAME,))},
-    ),
-    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=2.5),
-    "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
-    # Per-joint variable posture (waist + 12 leg joints; leaves all 8 arm joints free).
-    "lower_body_pose": RewardTermCfg(
-      func=LowerBodyVariablePosture,
-      weight=1.0,
-      params={"walking_threshold": 0.05},
-    ),
-    "hip_roll_deviation_l2": RewardTermCfg(
-      func=amp_mdp.joint_deviation_l2,
-      weight=-0.5,
-      params={
-        "asset_cfg": SceneEntityCfg(
-          "robot", joint_names=("left_hip_roll_joint", "right_hip_roll_joint")
-        ),
-      },
-    ),
-    # PT2_gait phase-locked omnidirectional contact schedule (prevents both
-    # toe-dragging and single-leg freezing by alternating stance/swing every ~0.4s).
     "gait_phase_contact": RewardTermCfg(
       func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
-      weight=12.0,
+      weight=8.0,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
@@ -308,6 +277,15 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "reward_margin": 0.10,
         "activity_timeout": 1.0,
         "foot_names": PT2_FOOT_BODY_NAMES,
+      },
+    ),
+    "swing_clearance": RewardTermCfg(
+      func=SwingClearanceReward,
+      weight=4.0,
+      params={
+        "target_height_m": 0.055,
+        "height_std_m": 0.025,
+        "command_threshold_m_s": 0.05,
       },
     ),
     "flat_touchdown": RewardTermCfg(
@@ -325,35 +303,6 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
       },
     ),
-    "walk_air_time_symmetry": RewardTermCfg(
-      func=amp_mdp.forward_feet_air_time_symmetry_huber_l1,
-      weight=-5.0,
-      params={
-        "sensor_name": "feet_ground_contact",
-        "command_name": "twist",
-        "air_time_soft_range": 0.10,
-        "huber_delta": 1.0,
-        "minimum_command": 0.06,
-        "warmup_seconds": 1.0,
-        "min_air_time": 0.08,
-      },
-    ),
-    # Gentle clearance/slip shaping + Gait/* TensorBoard diagnostics (no single-leg cheat).
-    "gait": RewardTermCfg(
-      func=GaitReward,
-      weight=1.0,
-      params={
-        "clearance_weight": 10.0,
-        "swing_height_weight": 0.4,
-        "slip_weight": 2.0,
-        "air_time_weight": 1.0,
-        "single_support_weight": 0.0,
-        "double_stance_weight": 0.0,
-        "air_time_min_s": 0.14,
-        "target_height_m": 0.06,
-        "command_threshold_m_s": 0.05,
-      },
-    ),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
       weight=-2.0,
@@ -367,21 +316,26 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "asset_cfg": SceneEntityCfg("robot", site_names=("left_foot", "right_foot")),
       },
     ),
-    "landing": RewardTermCfg(
-      func=_soft_landing,
-      weight=-9e-4,
-      params={"sensor_name": "feet_ground_contact"},
+    # 2. Upright posture, balance, heading, and survival.
+    "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
+    "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
+    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=2.5),
+    "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
+    "lower_body_pose": RewardTermCfg(
+      func=LowerBodyVariablePosture,
+      weight=1.0,
+      params={"walking_threshold": 0.05},
     ),
-    # Base regularization & safety.
+    # 3. Upper-body compliance & calm unloaded arm.
+    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.8),
+    "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
+    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-1.8),
+    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.01),
+    # 4. Basic safety & smoothness.
     "body_ang_vel": RewardTermCfg(func=_body_ang_vel_xy_l2, weight=-0.05),
     "lin_vel_z": RewardTermCfg(func=_lin_vel_z_l2, weight=-0.5),
     "dof_pos_limits": RewardTermCfg(func=amp_mdp.joint_pos_limits, weight=-1.0),
     "action_rate_l2": RewardTermCfg(func=amp_mdp.action_rate_l2, weight=-0.03),
-    "joint_velocity": RewardTermCfg(
-      func=env_mdp.joint_vel_l2,
-      weight=-0.0005,
-      params={"asset_cfg": SceneEntityCfg("robot")},
-    ),
     "self_collisions": RewardTermCfg(
       func=amp_mdp.self_collision_cost,
       weight=-0.5,

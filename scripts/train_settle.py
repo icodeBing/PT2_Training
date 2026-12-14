@@ -102,8 +102,12 @@ def train_stage(
   rl_cfg.save_interval = args.save_interval
   if stage == "teacher":
     command = cast(SettleCommandCfg, cfg.commands["twist"])
-    command.curriculum_steps = max(
-      1, rl_cfg.max_iterations * rl_cfg.num_steps_per_env // 4
+    # Keep full admittance velocity range from iter 0 while ramping physical
+    # tipping wrench 20% -> 100% over the first 3,000 iters so PT2 masters clean
+    # omnidirectional high-clearance stepping before full external loads.
+    command.curriculum_steps = 0
+    command.physical_force_curriculum_steps = (
+      min(3_000, max(1, rl_cfg.max_iterations // 4)) * rl_cfg.num_steps_per_env
     )
 
   snapshots = sorted(

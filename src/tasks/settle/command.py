@@ -86,6 +86,11 @@ class SettleCommandCfg(CommandTermCfg):
   body_damping: float = 22.0
   body_vel_limit: float = 0.60
   curriculum_steps: int = 0
+  # Two-stage physical force curriculum: ramp physical wrench applied to MuJoCo
+  # from 0.20 -> 1.00 over these steps while keeping full admittance velocity
+  # targets from step 0 so PT2 learns clean omnidirectional stepping first.
+  physical_force_curriculum_steps: int = 0
+  pure_axis_probability: float = 0.50
   # Deterministic horizontal wrench for play/validation, with zero load after hold.
   test_force_xy: tuple[float, float] | None = None
   test_safe: float = 8.0
@@ -315,7 +320,12 @@ class SettleCommand(CommandTerm):
         safe + curriculum * self._uniform((n, 1), (2.0, 10.0)),
       ),
     )
-    azimuth = self._uniform((n, 1), (-math.pi, math.pi))
+    random_azimuth = self._uniform((n, 1), (-math.pi, math.pi))
+    axis_idx = torch.randint(0, 4, (n, 1), device=self.device)
+    axis_angles = self.safe.new_tensor([0.0, math.pi, 0.5 * math.pi, -0.5 * math.pi])
+    pure_axis_azimuth = axis_angles[axis_idx]
+    use_pure_axis = torch.rand(n, 1, device=self.device) < cfg.pure_axis_probability
+    azimuth = torch.where(use_pure_axis, pure_axis_azimuth, random_azimuth)
     direction = torch.cat(
       (azimuth.cos(), azimuth.sin(), torch.zeros_like(azimuth)), dim=-1
     )
@@ -450,15 +460,23 @@ class SettleCommand(CommandTerm):
     self.hand_velocity[ids] = vel
     self.expected_load[ids] = self._force_w(self.nominal + offset, ids)
 
+  def _physical_force_scale(self) -> float:
+    steps = self.cfg.physical_force_curriculum_steps
+    if steps <= 0 or self.cfg.test_force_xy is not None:
+      return 1.0
+    progress = min(self._env.common_step_counter / steps, 1.0)
+    return 0.20 + 0.80 * progress
+
   def apply_load(self) -> None:
     data = self.robot.data
     positions = self._point_positions_w(slice(None))
     points, _, _ = self._point_positions_b(positions, slice(None))
     force = self._force_w(points, slice(None))
     self.applied_load[:] = force
+    phys_force = force * self._physical_force_scale()
     moment_arm = positions - data.body_com_pos_w[:, self._load_bodies]
     self.robot.write_external_wrench_to_sim(
-      force, torch.cross(moment_arm, force, dim=-1), body_ids=self._load_bodies
+      phys_force, torch.cross(moment_arm, phys_force, dim=-1), body_ids=self._load_bodies
     )
 
   def set_interactive_force(
