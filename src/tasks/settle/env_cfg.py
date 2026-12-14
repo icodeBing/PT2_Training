@@ -261,13 +261,13 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       sensor.history_length = cfg.decimation
 
   cfg.rewards = {
-    # Upper-body compliance, spring matching, and anti-flailing arm regularization.
-    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=2.5),
+    # Upper-body compliance, spring matching, and gentle anti-flailing arm regularization.
+    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.2),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
-    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-2.0),
-    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.02),
+    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-1.5),
+    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.005),
     # Whole-body admittance velocity, balance, uprightness, heading, and survival.
-    "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=2.0),
+    "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=3.0),
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
     "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
     "base_roll": RewardTermCfg(
@@ -296,7 +296,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # toe-dragging and single-leg freezing by alternating stance/swing every ~0.4s).
     "gait_phase_contact": RewardTermCfg(
       func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
-      weight=6.5,
+      weight=12.0,
       params={
         "sensor_name": "feet_ground_contact",
         "command_name": "twist",
