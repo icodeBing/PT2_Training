@@ -232,8 +232,30 @@ _RIGHT_ARM_JOINTS = (
 )
 
 
-def unloaded_arm_posture(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Hold unloaded arms near the default hanging pose; release immediately when pulled."""
+_SHOULDER_YAW_JOINTS = (
+  "left_shoulder_yaw_joint",
+  "right_shoulder_yaw_joint",
+)
+_SHOULDER_PITCH_ROLL_JOINTS = (
+  "left_shoulder_pitch_joint",
+  "left_shoulder_roll_joint",
+  "right_shoulder_pitch_joint",
+  "right_shoulder_roll_joint",
+)
+
+
+def unloaded_arm_posture(
+  env: ManagerBasedRlEnv,
+  std: float = 0.25,
+  pos_scale: float = 1.2,
+  quad_scale: float = 3.0,
+) -> torch.Tensor:
+  """Hold unloaded arms near default hanging pose; release strictly when pulled.
+
+  Combines a positive Gaussian reward with a bounded quadratic restoring pull so
+  that gradients never saturate at large deviations and the policy cannot use an
+  unloaded arm as a stiff counterweight rod.
+  """
   term = settle(env)
   robot = env.scene["robot"]
   cache = getattr(env, "_settle_arm_joint_ids", None)
@@ -261,7 +283,47 @@ def unloaded_arm_posture(env: ManagerBasedRlEnv) -> torch.Tensor:
   right_loaded = (
     term.mask[:, 1] | term.mask[:, 3] | (offset_norm[:, 1] > 0.005) | (offset_norm[:, 3] > 0.005)
   )
-  return (~left_loaded).float() * left_err + (~right_loaded).float() * right_err
+  left_score = pos_scale * torch.exp(-left_err / (std * std)) - quad_scale * left_err.clamp(max=1.0)
+  right_score = pos_scale * torch.exp(-right_err / (std * std)) - quad_scale * right_err.clamp(max=1.0)
+  return (~left_loaded).float() * left_score + (~right_loaded).float() * right_score
+
+
+def arm_nullspace_regularization(
+  env: ManagerBasedRlEnv,
+  yaw_weight: float = 0.8,
+  comfort_limit_rad: float = 0.55,
+  comfort_weight: float = 1.5,
+) -> torch.Tensor:
+  """Constrain PT2's 4-DOF arm swivel nullspace & extreme pitch/roll excursion.
+
+  - ``shoulder_yaw`` rotates coaxially along the upper arm and is unconstrained
+    by 3D wrist position tracking; a mild zero-position penalty prevents wild
+    elbow twisting without impeding 3D wrist compliance.
+  - ``shoulder_pitch`` and ``shoulder_roll`` have zero penalty inside the normal
+    compliance comfort zone ``|q - q_def| <= comfort_limit_rad`` and a soft
+    quadratic restoring cost outside to suppress exaggerated arm raising/flaring.
+  """
+  robot = env.scene["robot"]
+  cache = getattr(env, "_settle_arm_nullspace_ids", None)
+  if cache is None:
+    yaw_ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _SHOULDER_YAW_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    pr_ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _SHOULDER_PITCH_ROLL_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    cache = (yaw_ids, pr_ids)
+    env._settle_arm_nullspace_ids = cache
+  yaw_ids, pr_ids = cache
+  q_err = robot.data.joint_pos - robot.data.default_joint_pos
+  yaw_cost = yaw_weight * q_err[:, yaw_ids].square().clamp(max=4.0).sum(dim=-1)
+  pr_excess = (q_err[:, pr_ids].abs() - comfort_limit_rad).clamp_min(0.0)
+  comfort_cost = comfort_weight * pr_excess.square().clamp(max=2.0).sum(dim=-1)
+  return yaw_cost + comfort_cost
 
 
 def arm_joint_vel_l2(env: ManagerBasedRlEnv) -> torch.Tensor:

@@ -235,16 +235,16 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     },
   )
 
-  # Loosen arm action scale around the standing pose for upper-body compliance,
-  # while keeping legs/waist at PT2's 0.25 scale.
+  # Loosen pitch/roll/elbow action scale for upper-body compliance, while calming
+  # coaxial shoulder_yaw (swivel nullspace) to 0.15 and keeping legs/waist at 0.25.
   scale = dict(PT2_ACTION_SCALE)
   for expr in (
     ".*_shoulder_pitch_joint",
     ".*_shoulder_roll_joint",
-    ".*_shoulder_yaw_joint",
     ".*_elbow_pitch_joint",
   ):
     scale[expr] = max(scale.get(expr, 0.25), 0.35)
+  scale[".*_shoulder_yaw_joint"] = 0.15
   cfg.actions["joint_pos"] = mdp.SettlePositionActionCfg(
     entity_name="robot",
     actuator_names=(".*",),
@@ -281,7 +281,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "swing_clearance": RewardTermCfg(
       func=SwingClearanceReward,
-      weight=5.0,
+      weight=10.0,
       params={
         "target_height_m": 0.055,
         "height_std_m": 0.025,
@@ -326,10 +326,11 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=1.0,
       params={"walking_threshold": 0.05},
     ),
-    # 3. Upper-body compliance & calm unloaded arm.
+    # 3. Upper-body compliance, nullspace regularization & calm unloaded arm.
     "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.8),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
-    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=-1.8),
+    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=1.0),
+    "arm_nullspace": RewardTermCfg(func=mdp.arm_nullspace_regularization, weight=-1.0),
     "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.01),
     # 4. Basic safety & smoothness.
     "body_ang_vel": RewardTermCfg(func=_body_ang_vel_xy_l2, weight=-0.05),

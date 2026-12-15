@@ -29,6 +29,7 @@ from rsl_rl.utils import AMPLoader, Normalizer, resolve_nn_activation, store_cod
 from src.tasks.amp_loco.config.pt2_gait.constants import PT2_GAIT_MOTION_DIR
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import PT2_ANCHOR_NAME
 from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES
+from src.tasks.settle.symmetry import SettleMirrorHelper
 
 Stage = Literal["teacher", "adapt", "finetune"]
 STAGES: tuple[Stage, ...] = ("teacher", "adapt", "finetune")
@@ -199,6 +200,8 @@ class SettlePPO(PPO):
     amp_normalizer: Normalizer | None = None,
     amp_replay_buffer_size: int = 100_000,
     amploss_coef: float = 1.0,
+    mirror_helper: SettleMirrorHelper | None = None,
+    mirror_loss_coef: float = 0.0,
     **kwargs,
   ):
     super().__init__(policy, **kwargs)
@@ -207,6 +210,8 @@ class SettlePPO(PPO):
     self.amp_data = amp_data
     self.amp_normalizer = amp_normalizer
     self.amploss_coef = amploss_coef
+    self.mirror_helper = mirror_helper
+    self.mirror_loss_coef = float(mirror_loss_coef)
     self.amp_storage: ReplayBuffer | None = None
     if discriminator is not None:
       discriminator.to(self.device)
@@ -285,10 +290,12 @@ class SettlePPO(PPO):
     mean_value_loss = 0.0
     mean_surrogate_loss = 0.0
     mean_entropy = 0.0
+    mean_mirror_loss = 0.0
     mean_amp_loss = 0.0
     mean_grad_pen_loss = 0.0
     mean_policy_pred = 0.0
     mean_expert_pred = 0.0
+    use_mirror = self.mirror_helper is not None and self.mirror_loss_coef > 0.0
 
     generator = self.storage.mini_batch_generator(
       self.num_mini_batches, self.num_learning_epochs
@@ -385,6 +392,16 @@ class SettlePPO(PPO):
         - self.entropy_coef * entropy_batch.mean()
       )
 
+      if use_mirror and self.mirror_helper is not None:
+        mirrored_obs, mirrored_critic = self.mirror_helper.mirror_obs(
+          obs_batch, critic_obs_batch
+        )
+        mirrored_mu = self.settle_policy.act_inference(mirrored_obs, mirrored_critic)
+        expected_mirrored_mu = self.mirror_helper.mirror_actions(mu_batch)
+        mirror_loss = nn.functional.mse_loss(mirrored_mu, expected_mirrored_mu)
+        loss = loss + self.mirror_loss_coef * mirror_loss
+        mean_mirror_loss += mirror_loss.item()
+
       if use_amp and amp_policy_gen is not None and amp_expert_gen is not None:
         assert self.discriminator is not None
         policy_state, policy_next_state = next(amp_policy_gen)
@@ -441,6 +458,8 @@ class SettlePPO(PPO):
       "surrogate": mean_surrogate_loss,
       "entropy": mean_entropy,
     }
+    if use_mirror:
+      stats["symmetry"] = mean_mirror_loss / num_updates
     if use_amp:
       stats["amp"] = mean_amp_loss / num_updates
       stats["grad_pen"] = mean_grad_pen_loss / num_updates
@@ -554,16 +573,6 @@ class SettleRunner(OnPolicyRunner):
         train_cfg.get("amp_task_reward_lerp", 0.75),
       ).to(self.device)
 
-    self.alg = SettlePPO(
-      policy,
-      discriminator=discriminator,
-      amp_data=amp_data,
-      amp_normalizer=amp_normalizer,
-      amp_replay_buffer_size=int(train_cfg.get("amp_replay_buffer_size", 100_000)),
-      device=self.device,
-      **self.alg_cfg,
-      multi_gpu_cfg=self.multi_gpu_cfg,
-    )
     self.num_steps_per_env = self.cfg["num_steps_per_env"]
     self.save_interval = self.cfg["save_interval"]
     self.empirical_normalization = self.cfg["empirical_normalization"]
@@ -577,6 +586,29 @@ class SettleRunner(OnPolicyRunner):
     else:
       self.obs_normalizer = nn.Identity().to(self.device)
       self.privileged_obs_normalizer = nn.Identity().to(self.device)
+
+    mirror_loss_coef = float(train_cfg.get("mirror_loss_coef", 1.0))
+    mirror_helper = (
+      SettleMirrorHelper(
+        self.env,
+        obs_normalizer=self.obs_normalizer,
+        privileged_obs_normalizer=self.privileged_obs_normalizer,
+      )
+      if mirror_loss_coef > 0.0 and log_dir is not None and self.stage != "adapt"
+      else None
+    )
+    self.alg = SettlePPO(
+      policy,
+      discriminator=discriminator,
+      amp_data=amp_data,
+      amp_normalizer=amp_normalizer,
+      amp_replay_buffer_size=int(train_cfg.get("amp_replay_buffer_size", 100_000)),
+      mirror_helper=mirror_helper,
+      mirror_loss_coef=mirror_loss_coef,
+      device=self.device,
+      **self.alg_cfg,
+      multi_gpu_cfg=self.multi_gpu_cfg,
+    )
 
     self.alg.init_storage(
       self.training_type,
@@ -811,6 +843,7 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   amp_task_reward_lerp: float = 0.65
   amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
   amp_replay_buffer_size: int = 100_000
+  mirror_loss_coef: float = 1.0
 
 
 def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:

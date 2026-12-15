@@ -1,12 +1,16 @@
 """Unit tests for PT2 SETTLE force threshold, 3-stage adaptation, and gait shaping."""
 
+import types
 import unittest
 
 import torch
 
+from src.assets.robots.pt2.pt2_constants import PT2_JOINT_NAMES
 from src.tasks.settle.command import excess_force
 from src.tasks.settle.gait import gait_terms
+from src.tasks.settle.mdp import arm_nullspace_regularization, unloaded_arm_posture
 from src.tasks.settle.rl import SettleActorCritic, SettleExport, SettlePPO
+from src.tasks.settle.symmetry import _mirror_privileged_command
 
 
 class TestPt2Settle(unittest.TestCase):
@@ -132,6 +136,108 @@ class TestPt2Settle(unittest.TestCase):
       root_velocity=root_vel,
     )
     self.assertLess(air_tiny[0].item(), air_tiny[1].item())
+
+  def test_privileged_command_mirror_is_involution_and_swaps_sides(self):
+    torch.manual_seed(11)
+    # 3 history frames x 44 dims = 132
+    raw = torch.randn(4, 3 * 44)
+    mirrored = _mirror_privileged_command(raw)
+    roundtrip = _mirror_privileged_command(mirrored)
+    torch.testing.assert_close(roundtrip, raw)
+    # Frame 0 checks: cmd_xy y-flip, left/right wrist swap & y-flip, mask swap, scalars intact
+    f0 = raw[:, :44]
+    m0 = mirrored[:, :44]
+    torch.testing.assert_close(m0[:, 0], f0[:, 0])
+    torch.testing.assert_close(m0[:, 1], -f0[:, 1])
+    # load_b point 0 (left wrist) <-> point 1 (right wrist) with (+x, -y, +z)
+    torch.testing.assert_close(m0[:, 2:5], f0[:, 5:8] * torch.tensor([1.0, -1.0, 1.0]))
+    torch.testing.assert_close(m0[:, 5:8], f0[:, 2:5] * torch.tensor([1.0, -1.0, 1.0]))
+    # mask (indices 38..41): swap (0<->1, 2<->3)
+    torch.testing.assert_close(m0[:, 38:42], f0[:, [39, 38, 41, 40]])
+    # ramp_factor & spring (42..43): invariant
+    torch.testing.assert_close(m0[:, 42:44], f0[:, 42:44])
+
+  def test_arm_nullspace_and_unloaded_posture_gating(self):
+    num_joints = len(PT2_JOINT_NAMES)
+    q_def = torch.zeros(3, num_joints)
+    q = torch.zeros(3, num_joints)
+    idx = {name: i for i, name in enumerate(PT2_JOINT_NAMES)}
+    # Env 0: pitch/roll within 0.55 rad comfort zone -> zero nullspace cost
+    q[0, idx["left_shoulder_pitch_joint"]] = 0.40
+    q[0, idx["right_shoulder_roll_joint"]] = -0.50
+    # Env 1: coaxial shoulder_yaw twisted -> penalized
+    q[1, idx["left_shoulder_yaw_joint"]] = 0.50
+    # Env 2: shoulder_pitch beyond 0.55 rad comfort zone -> penalized
+    q[2, idx["right_shoulder_pitch_joint"]] = 1.05
+
+    robot = types.SimpleNamespace(
+      joint_names=list(PT2_JOINT_NAMES),
+      data=types.SimpleNamespace(joint_pos=q, default_joint_pos=q_def),
+    )
+    term = types.SimpleNamespace(
+      mask=torch.tensor(
+        [
+          [False, False, False, False],
+          [True, False, False, False],
+          [False, False, False, False],
+        ]
+      ),
+      offset=torch.zeros(3, 4, 3),
+    )
+    # Env 2 right wrist still recovering (>5mm) -> right side gated off
+    term.offset[2, 1, 0] = 0.02
+    env = types.SimpleNamespace(
+      device="cpu",
+      scene={"robot": robot},
+      command_manager=types.SimpleNamespace(get_term=lambda _name: term),
+    )
+
+    null_cost = arm_nullspace_regularization(env)
+    self.assertAlmostEqual(null_cost[0].item(), 0.0, places=6)
+    self.assertGreater(null_cost[1].item(), 0.15)
+    self.assertGreater(null_cost[2].item(), 0.30)
+
+    # Env 1 left side is loaded (masked), right side is at default -> positive reward (+1.2)
+    idle_rew = unloaded_arm_posture(env)
+    self.assertAlmostEqual(idle_rew[1].item(), 1.2, places=5)
+    # Env 2 right side is recovering (gated off), left side is at default -> +1.2
+    self.assertAlmostEqual(idle_rew[2].item(), 1.2, places=5)
+
+  def test_ppo_mirror_loss_reports_symmetry_stat(self):
+    torch.manual_seed(3)
+    n, obs_dim, critic_dim, act_dim = 8, 12, 20, 6
+    obs = torch.randn(n, obs_dim)
+    critic_obs = torch.randn(n, critic_dim)
+    policy = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="teacher",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      init_noise_std=0.4,
+    )
+    dummy_helper = types.SimpleNamespace(
+      mirror_obs=lambda o, c: (-o, -c),
+      mirror_actions=lambda a: -a,
+    )
+    alg = SettlePPO(
+      policy,
+      mirror_helper=dummy_helper,
+      mirror_loss_coef=1.0,
+      num_learning_epochs=1,
+      num_mini_batches=2,
+      device="cpu",
+    )
+    alg.init_storage("rl", n, 2, [obs_dim], [critic_dim], [act_dim])
+    for _ in range(2):
+      with torch.inference_mode():
+        alg.act(obs, critic_obs)
+        alg.process_env_step(torch.zeros(n), torch.zeros(n), {})
+    alg.compute_returns(critic_obs)
+    stats = alg.update()
+    self.assertIn("symmetry", stats)
+    self.assertGreaterEqual(stats["symmetry"], 0.0)
 
 
 if __name__ == "__main__":
