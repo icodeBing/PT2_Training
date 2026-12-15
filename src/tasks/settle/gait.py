@@ -447,9 +447,10 @@ class SwingClearanceReward:
     last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
     self.peak_heights = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
 
-    # Reward lifting the swing foot cleanly toward target_height_m during single support.
+    # Linear lift ramp from 0 -> target_height_m gives full gradient even at 1 mm
+    # clearance (unlike a narrow Gaussian centered at 5.5 cm) without over-lifting.
     swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
-    lift_score = torch.exp(-((height - target_height_m) / height_std_m).square())
+    lift_score = (height / target_height_m).clamp(0.0, 1.0)
     # Gate by forward progress along target velocity so standing on one leg gets 0.
     root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)

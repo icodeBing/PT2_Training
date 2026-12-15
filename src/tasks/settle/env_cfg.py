@@ -281,7 +281,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "swing_clearance": RewardTermCfg(
       func=SwingClearanceReward,
-      weight=4.0,
+      weight=5.0,
       params={
         "target_height_m": 0.055,
         "height_std_m": 0.025,
@@ -319,7 +319,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # 2. Upright posture, balance, heading, and survival.
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
     "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
-    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=2.5),
+    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.2),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     "lower_body_pose": RewardTermCfg(
       func=LowerBodyVariablePosture,

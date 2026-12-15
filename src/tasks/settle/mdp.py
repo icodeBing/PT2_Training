@@ -194,11 +194,11 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
   yaw_rate = term.robot.data.root_link_ang_vel_w[:, 2]
   err = term.heading_error.abs()
   env.extras["log"]["Settle/heading_error_rad"] = err.mean()
-  # Tight 0.25 rad kernel + unsaturated quadratic yaw penalty so eccentric pulls
-  # keep a strong restoring gradient without saturating.
+  # Keep a restoring gradient under eccentric single-arm pulls without
+  # overpowering walking velocity rewards when stepping into single support.
   return (
     2.0 * torch.exp(-term.heading_error.square() / 0.25**2)
-    - 4.0 * term.heading_error.square()
+    - 1.0 * term.heading_error.square()
     - yaw_rate.square().clamp(max=9.0)
   )
 
