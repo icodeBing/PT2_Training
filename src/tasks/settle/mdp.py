@@ -52,7 +52,7 @@ class SettlePositionAction(JointPositionAction):
 
 def safe_and_heading(env: ManagerBasedRlEnv) -> torch.Tensor:
   term = settle(env)
-  heading = term.heading_error[:, None]
+  heading = term.rc_heading_obs_angle()[:, None]
   safe_scale = float(term.cfg.safe_range[1])
   return torch.cat((term.safe / safe_scale, heading.cos(), heading.sin()), dim=-1)
 
@@ -168,18 +168,23 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
     err / 0.20, torch.zeros_like(err), reduction="none"
   )
   stall = (1.0 - progress).clamp(0.0, 2.0)
-  rest = 2.0 * torch.exp(-velocity.square().sum(dim=-1) / 0.05**2)
+  # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping.
+  turning_in_place = (~moving) & (term.target_yaw_rate.abs() > 0.15)
+  rest_sigma = torch.where(turning_in_place, 0.08, 0.05)
+  rest = 2.0 * torch.exp(-velocity.square().sum(dim=-1) / rest_sigma.square())
   logs = env.extras["log"]
   logs["Settle/moving_error_m_s"] = (err * moving).sum() / moving.sum().clamp_min(1)
   logs["Settle/rest_speed_m_s"] = (velocity.norm(dim=-1) * ~moving).sum() / (
     ~moving
   ).sum().clamp_min(1)
+  yaw_rate = term.robot.data.root_link_ang_vel_w[:, 2]
+  heading_ok = (
+    ((yaw_rate - term.target_yaw_rate).abs() < 0.35)
+    if term.cfg.heading_mode == "follow_pull"
+    else (term.heading_error.abs() < 0.25)
+  )
   logs["Settle/moving_tracking_fraction"] = (
-    moving
-    & (err < 0.05)
-    & (progress >= 0.8)
-    & (balance > 0.8)
-    & (term.heading_error.abs() < 0.25)
+    moving & (err < 0.05) & (progress >= 0.8) & (balance > 0.8) & heading_ok
   ).sum() / moving.sum().clamp_min(1)
   logs["Settle/over_safe_fraction"] = (
     (term.follow_force.norm(dim=-1) > 0).float().mean()
@@ -193,13 +198,35 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
   term = settle(env)
   yaw_rate = term.robot.data.root_link_ang_vel_w[:, 2]
   err = term.heading_error.abs()
-  env.extras["log"]["Settle/heading_error_rad"] = err.mean()
-  # Keep a restoring gradient under eccentric single-arm pulls without
-  # overpowering walking velocity rewards when stepping into single support.
+  wz_err = yaw_rate - term.target_yaw_rate
+  logs = env.extras["log"]
+  logs["Settle/heading_error_rad"] = err.mean()
+  logs["Settle/yaw_rate_error_rad_s"] = wz_err.abs().mean()
+  if term.cfg.heading_mode == "fixed":
+    return (
+      2.0 * torch.exp(-term.heading_error.square() / 0.25**2)
+      - 1.0 * term.heading_error.square()
+      - yaw_rate.square().clamp(max=9.0)
+    )
+
+  # Four-state adaptive heading reward:
+  # 1) Universal yaw-rate tracking (RC turn-in-place, RC steer, auto-turn, or 0 at rest/backstep).
+  # 2) In auto-turn mode: bonus for aligning body forward to pull velocity.
+  # 3) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
+  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.30**2) - 0.5 * wz_err.square().clamp(
+    max=4.0
+  )
+  align_bonus = torch.exp(-term.pull_angle_error.square() / 0.35**2)
+  hold_huber = torch.where(err < 1.0, err.square(), 2.0 * err - 1.0).clamp(max=3.0)
+  hold_score = torch.exp(-term.heading_error.square() / 0.25**2) - hold_huber
+  holding = (~term.rc_active) & (~term.turn_align_mode)
+  logs["Settle/pull_align_error_rad"] = (
+    term.pull_angle_error.abs() * term.turn_align_mode
+  ).sum() / term.turn_align_mode.sum().clamp_min(1)
   return (
-    2.0 * torch.exp(-term.heading_error.square() / 0.25**2)
-    - 1.0 * term.heading_error.square()
-    - yaw_rate.square().clamp(max=9.0)
+    rate_score
+    + term.turn_align_mode.float() * align_bonus
+    + holding.float() * hold_score
   )
 
 

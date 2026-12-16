@@ -99,6 +99,20 @@ class SettleCommandCfg(CommandTermCfg):
   test_hold_s: float = 8.0
   # Optional PT2_gait omnidirectional gait phase oscillator.
   gait_phase: AdaptiveGaitPhaseCfg | None = None
+  # Human-like heading arbitration:
+  # - "follow_pull": RC yaw overrides -> forward/lateral pulls align smoothly ->
+  #   rear pulls (> backward_enter_deg, hysteresis exit < backward_exit_deg) walk
+  #   backward without spinning 180 deg -> rest latches current heading.
+  # - "fixed": legacy locked initial_heading mode.
+  heading_mode: str = "follow_pull"
+  rc_yaw_rate_range: tuple[float, float] = (0.25, 0.80)
+  rc_turn_in_place_probability: float = 0.20
+  rc_steer_while_pull_probability: float = 0.15
+  heading_turn_gain: float = 1.2
+  max_turn_yaw_rate: float = 0.80
+  backward_enter_deg: float = 125.0
+  backward_exit_deg: float = 105.0
+  turn_stepping_radius: float = 0.15
 
   def build(self, env: ManagerBasedRlEnv) -> SettleCommand:
     return SettleCommand(self, env)
@@ -127,7 +141,15 @@ class SettleCommand(CommandTerm):
     n = self.num_envs
     self.safe = torch.full((n, 1), cfg.safe_range[1], device=self.device)
     self.initial_heading = torch.zeros(n, device=self.device)
+    self.hold_heading = torch.zeros(n, device=self.device)
     self.heading_error = torch.zeros_like(self.initial_heading)
+    self.rc_yaw_rate = torch.zeros(n, device=self.device)
+    self.rc_yaw_rate_active = torch.zeros(n, device=self.device)
+    self.target_yaw_rate = torch.zeros(n, device=self.device)
+    self.pull_angle_error = torch.zeros(n, device=self.device)
+    self.rc_active = torch.zeros(n, dtype=torch.bool, device=self.device)
+    self.backward_mode = torch.zeros(n, dtype=torch.bool, device=self.device)
+    self.turn_align_mode = torch.zeros(n, dtype=torch.bool, device=self.device)
     self.initialized = torch.zeros(n, dtype=torch.bool, device=self.device)
     self.mask = torch.zeros(n, _NUM_POINTS, dtype=torch.bool, device=self.device)
     self.spring = torch.zeros_like(self.initialized)
@@ -160,8 +182,29 @@ class SettleCommand(CommandTerm):
     self._gui_pitch: viser.GuiSliderHandle | None = None
     self._gui_safe: viser.GuiSliderHandle | None = None
     self._gui_body: viser.GuiDropdownHandle | None = None
+    self._gui_rc_yaw: viser.GuiSliderHandle | None = None
     self._gui_status: viser.GuiHtmlHandle | None = None
     self._gui_get_env_idx: Callable[[], int] | None = None
+
+  def effective_stepping_speed(self) -> torch.Tensor:
+    """Combined translational + turning speed used to gate stepping & gait posture."""
+    return (
+      self.body_velocity.norm(dim=-1)
+      + self.cfg.turn_stepping_radius * self.target_yaw_rate.abs()
+    )
+
+  def rc_heading_obs_angle(self) -> torch.Tensor:
+    """Heading angle encoded into the 2-D [cos, sin] actor observation slot.
+
+    In ``follow_pull`` mode this carries ONLY the operator RC yaw-rate command
+    (0 when the RC stick is centered -> [1, 0]), keeping real-robot deployment
+    100% free of F/T sensors and compass drift while preserving mirror symmetry.
+    """
+    if self.cfg.heading_mode == "fixed":
+      return self.heading_error
+    return (
+      self.rc_yaw_rate_active / max(float(self.cfg.heading_turn_gain), 1e-3)
+    ).clamp(-1.0, 1.0)
 
   @property
   def command(self) -> torch.Tensor:
@@ -228,6 +271,13 @@ class SettleCommand(CommandTerm):
     self.body_velocity[env_ids] = 0.0
     self.applied_load[env_ids] = 0.0
     self.test_time[env_ids] = 0.0
+    self.rc_yaw_rate[env_ids] = 0.0
+    self.rc_yaw_rate_active[env_ids] = 0.0
+    self.target_yaw_rate[env_ids] = 0.0
+    self.pull_angle_error[env_ids] = 0.0
+    self.rc_active[env_ids] = False
+    self.backward_mode[env_ids] = False
+    self.turn_align_mode[env_ids] = False
     self.gait_phase[env_ids] = 0.0
     self.gait_phase_active[env_ids] = False
     self.gait_phase_target_cadence[env_ids] = 0.0
@@ -349,6 +399,48 @@ class SettleCommand(CommandTerm):
       (n, _NUM_POINTS, 1), cfg.spring_stiffness_range
     )
 
+    # Sample RC yaw-rate regimes: turn-in-place (20%), steer-while-pull (15%), pure force (65%).
+    self.rc_yaw_rate[env_ids] = 0.0
+    if cfg.heading_mode == "follow_pull":
+      u_rc = torch.rand(n, device=self.device)
+      turn_in_place = u_rc < cfg.rc_turn_in_place_probability
+      steer_pull = (u_rc >= cfg.rc_turn_in_place_probability) & (
+        u_rc < cfg.rc_turn_in_place_probability + cfg.rc_steer_while_pull_probability
+      )
+      has_rc = turn_in_place | steer_pull
+      if has_rc.any():
+        signs = torch.where(
+          torch.rand(n, device=self.device) < 0.5,
+          -torch.ones(n, device=self.device),
+          torch.ones(n, device=self.device),
+        )
+        mags = self._uniform((n,), cfg.rc_yaw_rate_range)
+        self.rc_yaw_rate[env_ids] = torch.where(
+          has_rc, signs * mags, torch.zeros_like(mags)
+        )
+      if turn_in_place.any():
+        # 70% pure 0 N turn-in-place, 30% light below-safe arm contact while turning.
+        clear_load = turn_in_place & (torch.rand(n, device=self.device) < 0.70)
+        keep_light = turn_in_place & ~clear_load
+        if clear_load.any():
+          clear_ids = env_ids[clear_load]
+          self.mask[clear_ids] = False
+          self.constant_load[clear_ids] = 0.0
+          self.spring[clear_ids] = False
+        if keep_light.any():
+          light_ids = env_ids[keep_light]
+          self.spring[light_ids] = False
+          light_newtons = self.safe[light_ids] * self._uniform(
+            (len(light_ids), 1), (0.2, 0.7)
+          )
+          light_mask = self.mask[light_ids]
+          light_dir = torch.nn.functional.normalize(
+            self.constant_load[light_ids].sum(dim=1), dim=-1
+          )
+          self.constant_load[light_ids] = (
+            light_dir * light_newtons / light_mask.sum(1, keepdim=True).clamp_min(1)
+          )[:, None, :] * light_mask[:, :, None]
+
   def _update_metrics(self) -> None:
     pass
 
@@ -400,9 +492,10 @@ class SettleCommand(CommandTerm):
     self.initial_heading[ids] = torch.where(
       was_initialized, self.initial_heading[ids], heading
     )
+    self.hold_heading[ids] = torch.where(
+      was_initialized, self.hold_heading[ids], heading
+    )
     self.initialized[ids] = True
-    heading_error = self.initial_heading[ids] - heading
-    self.heading_error[ids] = torch.atan2(heading_error.sin(), heading_error.cos())
 
     if cfg.test_force_xy is None:
       elapsed = self.duration[ids] - self.time_left[ids]
@@ -430,7 +523,57 @@ class SettleCommand(CommandTerm):
       yaw_quat(data.root_link_quat_w[ids]),
       torch.cat((body_vel, torch.zeros_like(body_vel[:, :1])), -1),
     )
+
+    # Four-state human-like heading arbitration with RC yaw override.
+    speed = body_vel.norm(dim=-1)
+    translating = speed >= 0.05
+    rc_w = self.rc_yaw_rate[ids] * self.ramp_factor[ids]
+    rc_active = rc_w.abs() > 0.05
+    pull_yaw = torch.atan2(body_vel[:, 1], body_vel[:, 0])
+    delta_raw = pull_yaw - heading
+    delta_theta = torch.where(
+      translating,
+      torch.atan2(delta_raw.sin(), delta_raw.cos()),
+      torch.zeros_like(heading),
+    )
+    if cfg.heading_mode == "follow_pull":
+      enter_rad = math.radians(cfg.backward_enter_deg)
+      exit_rad = math.radians(cfg.backward_exit_deg)
+      prev_back = self.backward_mode[ids]
+      prev_holding = (~self.rc_active[ids]) & (~self.turn_align_mode[ids])
+      back_mode = (
+        translating
+        & (~rc_active)
+        & ((delta_theta.abs() > enter_rad) | (prev_back & (delta_theta.abs() > exit_rad)))
+      )
+      turn_align = translating & (~rc_active) & (~back_mode)
+      auto_wz = (cfg.heading_turn_gain * delta_theta).clamp(
+        -cfg.max_turn_yaw_rate, cfg.max_turn_yaw_rate
+      )
+      target_wz = torch.where(
+        rc_active, rc_w, torch.where(turn_align, auto_wz, torch.zeros_like(rc_w))
+      )
+      # Latch current heading when entering rest or backward mode; track live heading while turning.
+      refresh_hold = (~was_initialized) | (~prev_holding) | rc_active | turn_align
+      hold_heading = torch.where(refresh_hold, heading, self.hold_heading[ids])
+      self.hold_heading[ids] = hold_heading
+      h_err = hold_heading - heading
+      self.heading_error[ids] = torch.atan2(h_err.sin(), h_err.cos())
+      self.backward_mode[ids] = back_mode
+      self.turn_align_mode[ids] = turn_align
+    else:
+      target_wz = torch.where(rc_active, rc_w, torch.zeros_like(rc_w))
+      h_err = self.initial_heading[ids] - heading
+      self.heading_error[ids] = torch.atan2(h_err.sin(), h_err.cos())
+      self.backward_mode[ids] = False
+      self.turn_align_mode[ids] = False
+
+    self.rc_yaw_rate_active[ids] = rc_w
+    self.rc_active[ids] = rc_active
+    self.target_yaw_rate[ids] = target_wz
+    self.pull_angle_error[ids] = delta_theta
     self._command[ids, :2] = body_vel_b[:, :2]
+    self._command[ids, 2] = target_wz
     self._update_gait_phase(self._env.step_dt)
 
     # Integrate virtual arms in the root frame.
@@ -490,8 +633,9 @@ class SettleCommand(CommandTerm):
     load_mode: str = "stable",
     spring_stiffness: float = 80.0,
     spring_offset: float = 0.15,
+    rc_yaw_rate: float = 0.0,
   ) -> None:
-    """Override one environment's load with a live interactive 3D wrench or spring."""
+    """Override one environment's load with a live interactive 3D wrench/spring and RC yaw."""
     if body_mode not in _BODY_MASKS:
       raise ValueError(f"Unknown interactive body mode: {body_mode!r}")
     yaw_rad = math.radians(yaw_deg)
@@ -503,6 +647,8 @@ class SettleCommand(CommandTerm):
     mask = torch.tensor(_BODY_MASKS[body_mode], dtype=torch.bool, device=self.device)
     self.safe[env_idx] = safe_n
     self.time_left[env_idx] = 1e6
+    self.rc_yaw_rate[env_idx] = float(rc_yaw_rate)
+    rc_on = abs(rc_yaw_rate) > 0.01
     if load_mode == "spring":
       active = spring_stiffness > 0.0 and spring_offset > 0.0
       self.spring[env_idx] = True
@@ -510,7 +656,7 @@ class SettleCommand(CommandTerm):
       direction = self.anchor.new_tensor([dx, dy, dz])
       self.anchor[env_idx] = self.nominal + direction[None, :] * spring_offset
       self.stiffness[env_idx] = spring_stiffness
-      self.ramp_factor[env_idx] = 1.0 if active else 0.0
+      self.ramp_factor[env_idx] = 1.0 if (active or rc_on) else 0.0
     else:
       self.spring[env_idx] = False
       self.mask[env_idx] = mask if force_n > 0.0 else False
@@ -519,7 +665,7 @@ class SettleCommand(CommandTerm):
         self.constant_load[env_idx, mask, 0] = force_n * dx
         self.constant_load[env_idx, mask, 1] = force_n * dy
         self.constant_load[env_idx, mask, 2] = force_n * dz
-      self.ramp_factor[env_idx] = 1.0 if force_n > 0.0 else 0.0
+      self.ramp_factor[env_idx] = 1.0 if (force_n > 0.0 or rc_on) else 0.0
 
   def _apply_gui_override(self) -> None:
     assert (
@@ -531,6 +677,7 @@ class SettleCommand(CommandTerm):
       and self._gui_pitch is not None
       and self._gui_safe is not None
       and self._gui_body is not None
+      and self._gui_rc_yaw is not None
       and self._gui_get_env_idx is not None
     )
     self.set_interactive_force(
@@ -543,6 +690,7 @@ class SettleCommand(CommandTerm):
       load_mode=str(self._gui_mode.value),
       spring_stiffness=float(self._gui_stiffness.value),
       spring_offset=float(self._gui_offset.value),
+      rc_yaw_rate=float(self._gui_rc_yaw.value),
     )
 
   def create_gui(
@@ -630,6 +778,26 @@ class SettleCommand(CommandTerm):
         options=body_options,
         initial_value=init_body,
       )
+      rc_yaw_slider = server.gui.add_slider(
+        "RC Yaw Rate (rad/s)",
+        min=-0.8,
+        max=0.8,
+        step=0.05,
+        initial_value=0.0,
+      )
+      rc_buttons = server.gui.add_button_group(
+        "Quick RC Turn",
+        options=("Turn L (+0.6)", "Stop Turn", "Turn R (-0.6)"),
+      )
+      rc_presets = {"Turn L (+0.6)": 0.6, "Stop Turn": 0.0, "Turn R (-0.6)": -0.6}
+
+      @rc_buttons.on_click
+      def _(event) -> None:
+        enabled.value = True
+        rc_yaw_slider.value = rc_presets[event.target.value]
+        if on_change is not None:
+          on_change()
+
       presets: dict[str, tuple[str, float, float, float]] = {
         "0 N": ("stable", 0.0, 0.0, 0.0),
         "+X 5N": ("stable", 5.0, 0.0, 0.0),
@@ -666,11 +834,14 @@ class SettleCommand(CommandTerm):
         pitch_slider,
         safe_slider,
         body_dropdown,
+        rc_yaw_slider,
       ):
 
         @handle.on_update
         def _(_, _h=handle) -> None:
           if _h is force_slider and float(force_slider.value) > 0.0:
+            enabled.value = True
+          if _h is rc_yaw_slider and abs(float(rc_yaw_slider.value)) > 0.01:
             enabled.value = True
           if on_change is not None:
             on_change()
@@ -684,6 +855,7 @@ class SettleCommand(CommandTerm):
     self._gui_pitch = pitch_slider
     self._gui_safe = safe_slider
     self._gui_body = body_dropdown
+    self._gui_rc_yaw = rc_yaw_slider
     self._gui_status = status_html
     self._gui_get_env_idx = get_env_idx
 
@@ -706,6 +878,8 @@ class SettleCommand(CommandTerm):
       net_f = float(np.linalg.norm(applied[idx0].sum(axis=0)))
       safe_v = float(self.safe[idx0, 0].item())
       h_deg = math.degrees(float(self.heading_error[idx0].item()))
+      tgt_wz = float(self.target_yaw_rate[idx0].item())
+      act_wz = float(data.root_link_ang_vel_w[idx0, 2].item())
       self._gui_status.content = (
         '<div style="font-size:0.85em;line-height:1.4;font-family:monospace;'
         'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
@@ -714,7 +888,8 @@ class SettleCommand(CommandTerm):
         f"<b>Actual Vel:</b> {a_spd:.3f} m/s "
         f"({actual_vel[idx0, 0]:+.2f}, {actual_vel[idx0, 1]:+.2f})<br/>"
         f"<b>Net Force:</b> {net_f:.1f} N (safe={safe_v:.1f} N)<br/>"
-        f"<b>Vel Err:</b> {v_err:.3f} m/s | <b>Yaw Err:</b> {h_deg:+.1f}&deg;"
+        f"<b>Vel Err:</b> {v_err:.3f} m/s | <b>Yaw Err:</b> {h_deg:+.1f}&deg;<br/>"
+        f"<b>Wz (tgt/act):</b> {tgt_wz:+.2f} / {act_wz:+.2f} rad/s"
         "</div>"
       )
     for idx in env_indices:

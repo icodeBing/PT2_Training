@@ -107,7 +107,9 @@ def train_stage(
     # omnidirectional high-clearance stepping before full external loads.
     command.curriculum_steps = 0
     command.physical_force_curriculum_steps = (
-      min(3_000, max(1, rl_cfg.max_iterations // 4)) * rl_cfg.num_steps_per_env
+      0
+      if args.warm_start is not None
+      else min(3_000, max(1, rl_cfg.max_iterations // 4)) * rl_cfg.num_steps_per_env
     )
 
   snapshots = sorted(
@@ -134,6 +136,22 @@ def train_stage(
     if snapshots:
       runner.load(str(snapshots[-1]))
       runner.current_learning_iteration += 1
+    elif stage == "teacher" and args.warm_start is not None:
+      runner.load(str(args.warm_start), load_optimizer=False, stage_transfer=True)
+      runner.current_learning_iteration = 0
+      env.unwrapped.common_step_counter = 0
+      if args.warm_start_std is not None and args.warm_start_std > 0.0:
+        with torch.no_grad():
+          pol = runner.alg.settle_policy
+          if pol.noise_std_type == "scalar":
+            pol.std.clamp_min_(float(args.warm_start_std))
+          else:
+            lo = torch.log(torch.tensor(float(args.warm_start_std), device=pol.log_std.device))
+            pol.log_std.clamp_min_(lo)
+      print(
+        f"[INFO] Warm-started teacher from {args.warm_start} (min std={args.warm_start_std})",
+        flush=True,
+      )
     elif previous is not None:
       runner.load(str(previous), load_optimizer=False, stage_transfer=True)
       env.unwrapped.common_step_counter = 0
@@ -159,6 +177,18 @@ def main() -> None:
   )
   parser.add_argument(
     "--checkpoint", type=Path, help="Previous stage checkpoint for adapt or finetune."
+  )
+  parser.add_argument(
+    "--warm-start",
+    type=Path,
+    default=None,
+    help="Optional teacher checkpoint to warm-start teacher weights from (resets optimizer & iter).",
+  )
+  parser.add_argument(
+    "--warm-start-std",
+    type=float,
+    default=0.35,
+    help="Minimum exploration action std applied after --warm-start (default: 0.35).",
   )
   parser.add_argument("--gpu-id", type=str, default=None, help="Physical CUDA GPU id (e.g. 0).")
   parser.add_argument("--device", default="cuda:0")

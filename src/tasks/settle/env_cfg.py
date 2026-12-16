@@ -69,7 +69,7 @@ def _pt2_settle_gait_phase_cfg() -> AdaptiveGaitPhaseCfg:
     pure_turn_cadence_scale=1.5,
     forward_cadence_scale=1.3,
     backward_cadence_scale=1.2,
-    turning_radius=0.12,
+    turning_radius=0.15,
     command_threshold=0.05,
     min_joint_amplitude=0.08,
     full_joint_amplitude=0.35,
@@ -319,7 +319,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # 2. Upright posture, balance, heading, and survival.
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
     "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
-    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.2),
+    "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.8),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     "lower_body_pose": RewardTermCfg(
       func=LowerBodyVariablePosture,

@@ -172,7 +172,7 @@ class LowerBodyVariablePosture:
     self, env: ManagerBasedRlEnv, walking_threshold: float = 0.05
   ) -> torch.Tensor:
     robot = env.scene["robot"]
-    target_speed = self.term.body_velocity.norm(dim=-1)
+    target_speed = self.term.effective_stepping_speed()
     return variable_posture_reward(
       robot.data.joint_pos[:, self.joint_ids],
       robot.data.default_joint_pos[:, self.joint_ids],
@@ -433,7 +433,8 @@ class SwingClearanceReward:
   ) -> torch.Tensor:
     target = self.term.body_velocity
     target_speed = target.norm(dim=-1)
-    active = target_speed > command_threshold_m_s
+    translating = target_speed > command_threshold_m_s
+    active = self.term.effective_stepping_speed() > command_threshold_m_s
     clearance, sole_speed, load, contact, _ = self.feet.sample()
     just_reset = env.episode_length_buf <= 1
     if just_reset.any():
@@ -451,13 +452,19 @@ class SwingClearanceReward:
     # clearance (unlike a narrow Gaussian centered at 5.5 cm) without over-lifting.
     swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
     lift_score = (height / target_height_m).clamp(0.0, 1.0)
-    # Gate by forward progress along target velocity so standing on one leg gets 0.
+    # Gate by translational progress when walking, or yaw-rate progress when turning in place.
     root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
     fwd_progress = (
       (root_vel * direction).sum(dim=-1) / target_speed.clamp_min(command_threshold_m_s)
     ).clamp(0.0, 1.0)
-    reward = (lift_score * swinging.to(height.dtype)).sum(dim=-1) * fwd_progress
+    target_wz = self.term.target_yaw_rate
+    root_wz = self.term.robot.data.root_link_ang_vel_w[:, 2]
+    yaw_progress = (
+      (root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)
+    ).clamp(0.0, 1.0)
+    progress = torch.where(translating, fwd_progress, yaw_progress)
+    reward = (lift_score * swinging.to(height.dtype)).sum(dim=-1) * progress
 
     # Log physical gait diagnostics to TensorBoard.
     moving_count = active.sum().clamp_min(1)
