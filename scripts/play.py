@@ -60,7 +60,7 @@ class PlayConfig:
   _demo_mode: tyro.conf.Suppress[bool] = False
 
 
-def run_play(task_id: str, cfg: PlayConfig):
+def run_play(task_id: str, cfg: PlayConfig, *, open_local_viewer: bool = False):
   def configure_default_pose_reset(env_cfg: Any) -> None:
     """Use a deterministic play reset instead of sampled motion frames."""
     if "reset_from_motion" not in env_cfg.events:
@@ -496,7 +496,22 @@ def run_play(task_id: str, cfg: PlayConfig):
       print("[INFO]: Viser command hotkeys enabled: W/S vx, A/D vy, Q/E yaw.")
     if video_recorder is not None:
       print("[WARN]: Interactive R recording is only available with --viewer native.")
-    ViserPlayViewer(env, policy).run()
+    if open_local_viewer:
+      import webbrowser
+
+      import viser
+
+      server = viser.ViserServer(host="127.0.0.1", port=cfg.viser_port or 8088, label=task_id)
+      try:
+        viewer = ViserPlayViewer(env, policy, viser_server=server)
+        url = f"http://127.0.0.1:{server.get_port()}/"
+        print(f"[INFO] Local Viser: {url}", flush=True)
+        webbrowser.open_new_tab(url)
+        viewer.run()
+      finally:
+        server.stop()
+    else:
+      ViserPlayViewer(env, policy).run()
   else:
     raise RuntimeError(f"Unsupported viewer backend: {resolved_viewer}")
 

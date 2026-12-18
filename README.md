@@ -46,6 +46,25 @@ python scripts/train.py PT2_up --env.scene.num-envs=4096 --gpu-ids '[0]'
 
 可将 `--gpu-ids` 改成机器上可用的物理 GPU 编号。小规模启动时可将环境数设为 `16`，并传入 `--agent.max-iterations=2`。
 
+## 本地交互回放 PT2 SETTLE
+
+安装项目依赖后，在本机项目根目录运行下列任一命令。若存在项目内的 `.venv-cu128`，脚本会优先使用该环境，否则使用当前 Python 环境。仅加载可信来源的 PyTorch 模型。
+
+```bash
+# 通过本机 SSH 别名 zjutrobot706 下载，也可设置 PT2_SSH_HOST
+./scripts/play_local.py /path/to/run/adapt/checkpoint_final.pt
+
+# 指定其他 SSH 主机
+./scripts/play_local.py user@host:/path/to/run/finetune/checkpoint_final.pt
+
+# 离线回放，传入上次命令打印的本地文件路径
+./scripts/play_local.py logs/local_play/checkpoint_final_示例编号.pt
+```
+
+传入远端路径时会重新下载到 `logs/local_play/`。若指定的 `checkpoint_final.pt` 不在实验根目录，脚本会再查找其 `adapt/` 子目录。脚本从模型中识别 teacher、adapt 或 finetune 阶段，在本机启动单环境仿真，自动打开浏览器。默认地址为 `http://127.0.0.1:8088/`，端口占用时以终端输出为准。
+
+展开 **Commands → PT2 SETTLE Interactive Force** 可调节受力位置、方向和大小。按 Ctrl+C 停止仿真。
+
 ## 配置与资产
 
 各任务的配置工厂每次都创建独立对象。训练参数、数据路径和事件覆盖项可以在对应的配置目录中调整。
