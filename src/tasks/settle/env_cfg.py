@@ -41,6 +41,8 @@ from src.tasks.settle.gait import (
   LowerBodyVariablePosture,
   SwingClearanceReward,
   foot_distance_penalty,
+  landing_impact,
+  touchdown_rebound,
 )
 from src.tasks.velocity.mdp import AdaptiveGaitPhaseCfg
 
@@ -256,6 +258,8 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
   # Keep self-collision sensor responsive to brief contacts.
   for sensor in cfg.scene.sensors:
+    if sensor.name == "feet_ground_contact":
+      sensor.history_length = cfg.decimation
     if sensor.name == "self_collision":
       sensor.reduce = "maxforce"
       sensor.history_length = cfg.decimation
@@ -288,6 +292,8 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "command_threshold_m_s": 0.05,
       },
     ),
+    "touchdown_rebound": RewardTermCfg(func=touchdown_rebound, weight=-3.0),
+    "landing_impact": RewardTermCfg(func=landing_impact, weight=-0.5),
     "flat_touchdown": RewardTermCfg(
       func=amp_mdp.flat_touchdown,
       weight=-1.0,
@@ -305,8 +311,8 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
-      weight=-2.0,
-      params={"min_distance": 0.15},
+      weight=-10.0,
+      params={"min_distance": 0.16, "min_lateral_distance": 0.17},
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,

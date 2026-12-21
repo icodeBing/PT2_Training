@@ -7,7 +7,7 @@ import torch
 
 from src.assets.robots.pt2.pt2_constants import PT2_JOINT_NAMES
 from src.tasks.settle.command import excess_force
-from src.tasks.settle.gait import gait_terms
+from src.tasks.settle.gait import FEET, foot_distance_penalty, gait_terms
 from src.tasks.settle.mdp import arm_nullspace_regularization, unloaded_arm_posture
 from src.tasks.settle.rl import SettleActorCritic, SettleExport, SettlePPO
 from src.tasks.settle.symmetry import _mirror_privileged_command
@@ -238,6 +238,39 @@ class TestPt2Settle(unittest.TestCase):
     stats = alg.update()
     self.assertIn("symmetry", stats)
     self.assertGreaterEqual(stats["symmetry"], 0.0)
+
+  def test_foot_distance_penalty_enforces_body_frame_lateral_width(self):
+    import math
+
+    # Env 0: yaw=0, healthy standing/wide stride (dY=0.198m) -> 0 penalty
+    # Env 1: yaw=0, long forward stride (dX=0.25m) but narrow catwalk (dY=0.12m) -> penalized
+    # Env 2: yaw=+90deg, same narrow catwalk rotated into world frame -> same penalty
+    # Env 3: yaw=0, crossed feet (dY=-0.04m) -> penalized more than Env 1
+    q0 = [1.0, 0.0, 0.0, 0.0]
+    q90 = [math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4)]
+    root_quat = torch.tensor([q0, q0, q90, q0], dtype=torch.float32)
+    foot_pos = torch.tensor(
+      [
+        [[0.10, 0.099, 0.05], [-0.10, -0.099, 0.05]],
+        [[0.25, 0.060, 0.05], [0.00, -0.060, 0.05]],
+        [[-0.060, 0.25, 0.05], [0.060, 0.00, 0.05]],
+        [[0.10, -0.020, 0.05], [0.00, 0.020, 0.05]],
+      ],
+      dtype=torch.float32,
+    )
+    robot = types.SimpleNamespace(
+      body_names=list(FEET),
+      data=types.SimpleNamespace(
+        body_link_pos_w=foot_pos, root_link_quat_w=root_quat
+      ),
+    )
+    env = types.SimpleNamespace(scene={"robot": robot}, extras={"log": {}})
+    cost = foot_distance_penalty(env, min_distance=0.16, min_lateral_distance=0.17)
+    self.assertAlmostEqual(cost[0].item(), 0.0, places=6)
+    self.assertAlmostEqual(cost[1].item(), 0.05, places=5)
+    self.assertAlmostEqual(cost[2].item(), 0.05, places=5)
+    self.assertGreater(cost[3].item(), cost[1].item())
+    self.assertIn("Settle/foot_lateral_gap_m", env.extras["log"])
 
 
 if __name__ == "__main__":

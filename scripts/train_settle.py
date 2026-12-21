@@ -100,6 +100,11 @@ def train_stage(
   rl_cfg.seed = cfg.seed
   rl_cfg.max_iterations = getattr(args, f"{stage}_iters")
   rl_cfg.save_interval = args.save_interval
+  if args.learning_rate is not None:
+    rl_cfg.algorithm.learning_rate = args.learning_rate
+  if args.desired_kl is not None:
+    rl_cfg.algorithm.desired_kl = args.desired_kl
+  warm_start = args.warm_start if stage == args.stage or stage == "teacher" else None
   if stage == "teacher":
     command = cast(SettleCommandCfg, cfg.commands["twist"])
     # Keep full admittance velocity range from iter 0 while ramping physical
@@ -118,7 +123,10 @@ def train_stage(
   )
   if snapshots and checkpoint_stage(snapshots[-1]) != stage:
     raise ValueError(f"Wrong stage in {snapshots[-1]}")
-  if not snapshots and stage != "teacher":
+  if not snapshots and stage == "finetune" and warm_start is not None:
+    if checkpoint_stage(warm_start) != "finetune":
+      raise ValueError("Finetune warm-start requires a finetune checkpoint")
+  elif not snapshots and stage != "teacher":
     required = STAGES[STAGES.index(stage) - 1]
     if previous is None or checkpoint_stage(previous) != required:
       raise ValueError(f"{stage} needs a {required} checkpoint")
@@ -136,11 +144,11 @@ def train_stage(
     if snapshots:
       runner.load(str(snapshots[-1]))
       runner.current_learning_iteration += 1
-    elif stage == "teacher" and args.warm_start is not None:
-      runner.load(str(args.warm_start), load_optimizer=False, stage_transfer=True)
+    elif warm_start is not None:
+      runner.load(str(warm_start), load_optimizer=False, stage_transfer=True)
       runner.current_learning_iteration = 0
       env.unwrapped.common_step_counter = 0
-      if args.warm_start_std is not None and args.warm_start_std > 0.0:
+      if stage == "teacher" and args.warm_start_std is not None and args.warm_start_std > 0.0:
         with torch.no_grad():
           pol = runner.alg.settle_policy
           if pol.noise_std_type == "scalar":
@@ -149,7 +157,7 @@ def train_stage(
             lo = torch.log(torch.tensor(float(args.warm_start_std), device=pol.log_std.device))
             pol.log_std.clamp_min_(lo)
       print(
-        f"[INFO] Warm-started teacher from {args.warm_start} (min std={args.warm_start_std})",
+        f"[INFO] Warm-started {stage} from {warm_start} (fresh optimizer and iteration counter)",
         flush=True,
       )
     elif previous is not None:
@@ -182,14 +190,16 @@ def main() -> None:
     "--warm-start",
     type=Path,
     default=None,
-    help="Optional teacher checkpoint to warm-start teacher weights from (resets optimizer & iter).",
+    help="Initialize teacher or finetune from a same-stage checkpoint (fresh optimizer).",
   )
   parser.add_argument(
     "--warm-start-std",
     type=float,
     default=0.35,
-    help="Minimum exploration action std applied after --warm-start (default: 0.35).",
+    help="Teacher-only minimum exploration action std applied after --warm-start (default: 0.35).",
   )
+  parser.add_argument("--learning-rate", type=float, help="Initial PPO learning rate.")
+  parser.add_argument("--desired-kl", type=float, help="KL target for adaptive PPO.")
   parser.add_argument("--gpu-id", type=str, default=None, help="Physical CUDA GPU id (e.g. 0).")
   parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--num-envs", type=int, default=4096)
@@ -211,6 +221,11 @@ def main() -> None:
   ):
     if getattr(args, name) <= 0:
       parser.error(f"--{name.replace('_', '-')} must be positive")
+  if args.warm_start and (args.checkpoint or args.stage == "adapt"):
+    parser.error("--warm-start cannot be combined with --checkpoint or --stage adapt")
+  for value in (args.learning_rate, args.desired_kl):
+    if value is not None and not 0 < value < float("inf"):
+      parser.error("--learning-rate and --desired-kl must be finite and positive")
   if args.checkpoint and args.stage in ("all", "teacher"):
     parser.error("--checkpoint is only used when starting adapt or finetune separately")
   if args.device.startswith("cuda") and not torch.cuda.is_available():

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import mujoco
 import torch
+from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 
 from src.tasks.settle.command import SettleCommand
 
@@ -395,14 +396,108 @@ def feet_mode_symmetry(
 
 def foot_distance_penalty(
   env: ManagerBasedRlEnv,
-  min_distance: float = 0.15,
+  min_distance: float = 0.16,
+  min_lateral_distance: float = 0.17,
 ) -> torch.Tensor:
-  """Penalize feet getting closer than min_distance (PT2 hip width is 0.198 m)."""
+  """Penalize narrow foot spacing in both XY distance and body-frame lateral gap.
+
+  PT2 hip width is 0.198 m and each foot sole is ~0.10 m wide, so a lateral
+  gap below 0.17 m leaves less than ~7 cm inner clearance between shoes.
+  Using signed body-frame lateral gap (y_left - y_right) prevents catwalk /
+  scissor stepping even during long strides where XY distance exceeds min_distance.
+  """
   robot = env.scene["robot"]
   foot_ids = [robot.body_names.index(name) for name in FEET]
-  pos = robot.data.body_link_pos_w[:, foot_ids, :2]
-  dist = (pos[:, 0] - pos[:, 1]).norm(dim=-1)
-  return (min_distance - dist).clamp_min(0.0).square()
+  pos_w = robot.data.body_link_pos_w[:, foot_ids]
+  rel_w = pos_w[:, 0] - pos_w[:, 1]
+  rel_b = quat_apply_inverse(yaw_quat(robot.data.root_link_quat_w), rel_w)
+  euclid_dist = rel_b[:, :2].norm(dim=-1)
+  lateral_gap = rel_b[:, 1]
+  euclid_deficit = (min_distance - euclid_dist).clamp_min(0.0)
+  lateral_deficit = (min_lateral_distance - lateral_gap).clamp_min(0.0)
+  if hasattr(env, "extras") and isinstance(env.extras.get("log"), dict):
+    env.extras["log"]["Settle/foot_lateral_gap_m"] = lateral_gap.mean()
+  return lateral_deficit + euclid_deficit
+
+
+class BackwardLanding:
+  """Per-foot contact state in left/right order. Force history is newest first."""
+
+  def __init__(self, num_envs: int, device: str, physics_dt: float, decimation: int):
+    self.decimation = decimation
+    # Count physics ticks to avoid rounding 30/100/220 ms at boundaries.
+    self.min_swing = round(0.100 / physics_dt)
+    self.min_gap = round(0.030 / physics_dt)
+    self.window = round(0.220 / physics_dt)
+    self.impact_window = round(0.040 / physics_dt)
+    self.air = torch.zeros((num_envs, 2), device=device, dtype=torch.long)
+    self.age = torch.full_like(self.air, self.window)
+    self.peak = torch.zeros_like(self.air, dtype=torch.float32)
+    self.bounced = torch.zeros_like(self.air, dtype=torch.bool)
+
+  def reset(self, env_ids=None):
+    ids = slice(None) if env_ids is None else env_ids
+    self.air[ids] = 0
+    self.age[ids] = self.window
+    self.peak[ids] = 0
+    self.bounced[ids] = False
+
+  def update(self, force_z, body_weight, height, phase, backward, logs):
+    """Return swing weight, rebound cost and once-per-landing impact cost."""
+    # Account for all 8 physics samples, including contacts between policy ticks.
+    force = force_z.abs()
+    loaded = force >= 1.0
+    hit = loaded.any(-1)
+    trailing = loaded.int().argmax(-1)
+    bw = force.amax(-1) / body_weight
+    back = backward[:, None]
+    # Ignore contact chatter and do not re-arm on the second strike.
+    self.age = self.age + self.decimation
+    touchdown = back & (self.age >= self.window) & (self.air >= self.min_swing) & hit
+    self.air = torch.where(hit, trailing, self.air + self.decimation)
+    self.age = torch.where(touchdown, 0, self.age)
+    self.age = torch.where(back, self.age, self.window)
+    recent = self.age < self.window
+
+    # Charge only the increase in peak excess over the first 40 ms.
+    prev = torch.where(touchdown, 0.0, self.peak)
+    self.peak = torch.where(self.age < self.impact_window, torch.maximum(prev, bw), prev)
+    impact = ((self.peak - 3.5).clamp(0, 3).square()
+              - (prev - 3.5).clamp(0, 3).square())
+
+    # At least 30 ms unloaded and >3 mm clear. Saturate at 15 mm.
+    rebound = recent & (self.air >= self.min_gap) & (height > 0.003)
+    cost = rebound * ((height - 0.003) / 0.012).clamp(0, 1)
+    self.bounced = self.bounced & ~touchdown
+    event = rebound & ~self.bounced
+    self.bounced = self.bounced | event
+
+    # Complement of the 60% stance schedule. Left swing is centered at
+    # 0.25 and right swing at 0.75. Fade around each edge over 0.05 cycles.
+    left = (phase - 0.25).abs()
+    left = torch.minimum(left, 1.0 - left)
+    distance = torch.stack((left, 0.5 - left), dim=1)
+    gate = ((0.225 - distance) / 0.05).clamp(0, 1)
+    gate = torch.where(back, gate * (~recent), 1.0)
+
+    # Sum each event only once. Ratio of summed bounces / touchdowns gives
+    # the rebound fraction, including when a landing spans rollout boundaries.
+    for k, side in enumerate(("left", "right")):
+      logs[f"Backward/touchdowns_{side}"] = touchdown[:, k].float().sum()
+      logs[f"Backward/rebounds_{side}"] = event[:, k].float().sum()
+    logs["Backward/impact_excess_sq_sum"] = impact.sum()
+    logs["Backward/active_fraction"] = backward.float().mean()
+    return gate, cost.sum(-1), impact.sum(-1)
+
+
+def touchdown_rebound(env: ManagerBasedRlEnv) -> torch.Tensor:
+  swing = env.reward_manager.get_term_cfg("swing_clearance").func
+  return swing.landing_terms(env)[1]
+
+
+def landing_impact(env: ManagerBasedRlEnv) -> torch.Tensor:
+  swing = env.reward_manager.get_term_cfg("swing_clearance").func
+  return swing.landing_terms(env)[2]
 
 
 class SwingClearanceReward:
@@ -413,15 +508,34 @@ class SwingClearanceReward:
     if cfg.params.get("target_height_m", 0.055) <= 0.0:
       raise ValueError("target_height_m must be positive.")
     self.feet = GaitFeet(env)
+    self.landing = BackwardLanding(env.num_envs, env.device, env.physics_dt, env.cfg.decimation)
+    self._landing_step = -1
     self.peak_heights = torch.zeros(
       env.num_envs, 2, device=env.device, dtype=torch.float32
     )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    self.landing.reset(env_ids)
+    self._landing_step = -1
     if env_ids is None:
       self.peak_heights.zero_()
     else:
       self.peak_heights[env_ids] = 0.0
+
+  def landing_terms(self, env: ManagerBasedRlEnv):
+    # All three reward terms share a single update regardless of evaluation order.
+    if self._landing_step != env.common_step_counter:
+      self._sample = self.feet.sample()
+      hist = self.feet.sensor.data.force_history
+      if hist is None or hist.shape[2] < self.landing.decimation:
+        raise RuntimeError("SETTLE needs one policy step of foot force history")
+      self._landing_terms = self.landing.update(
+        hist[:, self.feet.sensor_ids, :self.landing.decimation, 2],
+        self.feet.body_weight, self._sample[0], self.term.gait_phase,
+        self.term.backward_mode, env.extras["log"],
+      )
+      self._landing_step = env.common_step_counter
+    return self._landing_terms
 
   def __call__(
     self,
@@ -435,7 +549,8 @@ class SwingClearanceReward:
     target_speed = target.norm(dim=-1)
     translating = target_speed > command_threshold_m_s
     active = self.term.effective_stepping_speed() > command_threshold_m_s
-    clearance, sole_speed, load, contact, _ = self.feet.sample()
+    swing_gate, _, _ = self.landing_terms(env)
+    clearance, sole_speed, load, contact, _ = self._sample
     just_reset = env.episode_length_buf <= 1
     if just_reset.any():
       self.peak_heights[just_reset] = 0.0
@@ -464,7 +579,7 @@ class SwingClearanceReward:
       (root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)
     ).clamp(0.0, 1.0)
     progress = torch.where(translating, fwd_progress, yaw_progress)
-    reward = (lift_score * swinging.to(height.dtype)).sum(dim=-1) * progress
+    reward = (lift_score * swing_gate * swinging.to(height.dtype)).sum(dim=-1) * progress
 
     # Log physical gait diagnostics to TensorBoard.
     moving_count = active.sum().clamp_min(1)
