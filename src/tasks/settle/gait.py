@@ -396,13 +396,14 @@ def feet_mode_symmetry(
 
 def foot_distance_penalty(
   env: ManagerBasedRlEnv,
-  min_distance: float = 0.16,
-  min_lateral_distance: float = 0.17,
+  min_distance: float = 0.17,
+  min_lateral_distance: float = 0.18,
+  moving_threshold: float = 0.05,
 ) -> torch.Tensor:
   """Penalize narrow foot spacing in both XY distance and body-frame lateral gap.
 
   PT2 hip width is 0.198 m and each foot sole is ~0.10 m wide, so a lateral
-  gap below 0.17 m leaves less than ~7 cm inner clearance between shoes.
+  gap below 0.18 m leaves less than ~8 cm inner clearance between shoes.
   Using signed body-frame lateral gap (y_left - y_right) prevents catwalk /
   scissor stepping even during long strides where XY distance exceeds min_distance.
   """
@@ -417,6 +418,14 @@ def foot_distance_penalty(
   lateral_deficit = (min_lateral_distance - lateral_gap).clamp_min(0.0)
   if hasattr(env, "extras") and isinstance(env.extras.get("log"), dict):
     env.extras["log"]["Settle/foot_lateral_gap_m"] = lateral_gap.mean()
+    cmd_mgr = getattr(env, "command_manager", None)
+    if cmd_mgr is not None:
+      term = cast(SettleCommand, cmd_mgr.get_term("twist"))
+      moving = term.effective_stepping_speed() >= moving_threshold
+      if moving.any():
+        env.extras["log"]["Settle/moving_foot_lateral_gap_m"] = lateral_gap[
+          moving
+        ].mean()
   return lateral_deficit + euclid_deficit
 
 

@@ -311,8 +311,8 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
-      weight=-10.0,
-      params={"min_distance": 0.16, "min_lateral_distance": 0.17},
+      weight=-30.0,
+      params={"min_distance": 0.17, "min_lateral_distance": 0.18},
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,
@@ -345,7 +345,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "action_rate_l2": RewardTermCfg(func=amp_mdp.action_rate_l2, weight=-0.03),
     "self_collisions": RewardTermCfg(
       func=amp_mdp.self_collision_cost,
-      weight=-0.5,
+      weight=-3.0,
       params={"sensor_name": "self_collision", "force_threshold": 1.0},
     ),
   }

@@ -134,7 +134,7 @@
               <joint range="-0.17 2.26" type="hinge" damping="0" frictionloss="0" axis="0 1 0" name="right_knee_pitch_joint" limited="true" />
               <inertial pos="0.00936463160407878 -0.00142167085042112 -0.0672334908248846" fullinertia="0.00499428 0.00468262 0.00197182 0.00002570 0.00016697 -0.00007984" mass="1.54430697" />
               <geom mesh="right_knee_pitch_Link" group="1" conaffinity="0" pos="0 0 0" type="mesh" contype="0" material="right_knee_pitch_Link_mat" mass="0" />
-              <geom pos="0.009902 -0.000002 -0.103127" rgba="0.9372549019607843 0.26666666666666666 0.26666666666666666 1" group="3" contype="1" conaffinity="1" name="right_knee_pitch_link_collision_1" type="cylinder" size="0.069322 0.047727" />
+              <geom pos="0.009902 -0.000002 -0.090" rgba="0.9372549019607843 0.26666666666666666 0.26666666666666666 1" group="3" contype="1" conaffinity="1" name="right_knee_pitch_link_collision_1" type="cylinder" size="0.080 0.060" />
               <body name="right_ankle_pitch_link" pos="0.001988147054855 0 -0.165">
                 <joint range="-0.43 0.69" type="hinge" damping="0" frictionloss="0" axis="-2.33952976256087E-05 -0.99999999972633 0" name="right_ankle_pitch_joint" limited="true" />
                 <inertial pos="-0.00967530845899035 1.89405863108838E-06 1.10723690288639E-06" fullinertia="0.00031584 0.00036315 0.00036908 -0.00000004 -0.00000005 -0.00000002" mass="0.59730666" />
@@ -177,7 +177,7 @@
               <joint range="-0.17 2.26" type="hinge" damping="0" frictionloss="0" axis="0 1 0" name="left_knee_pitch_joint" limited="true" />
               <inertial pos="0.00935703410728346 0.0014622635370994 -0.0675132570620524" fullinertia="0.00512463 0.00479800 0.00198765 -0.00002560 0.00016223 0.00007685" mass="1.55337661" />
               <geom mesh="left_knee_pitch_Link" group="1" conaffinity="0" pos="0 0 0" type="mesh" contype="0" material="left_knee_pitch_Link_mat" mass="0" />
-              <geom pos="0.009901546885111277 0.000002425275350949678 -0.1031272418051958" rgba="0.9372549019607843 0.26666666666666666 0.26666666666666666 1" group="3" contype="1" conaffinity="1" name="left_knee_pitch_link_collision_1" type="cylinder" size="0.06932194670891419 0.04772724263370035" />
+              <geom pos="0.009901546885111277 0.000002425275350949678 -0.090" rgba="0.9372549019607843 0.26666666666666666 0.26666666666666666 1" group="3" contype="1" conaffinity="1" name="left_knee_pitch_link_collision_1" type="cylinder" size="0.080 0.060" />
               <body name="left_ankle_pitch_link" pos="0.0019889 0 -0.165">
                 <joint range="-0.43 0.69" type="hinge" damping="0" frictionloss="0" axis="1.5597E-05 -1 0" name="left_ankle_pitch_joint" limited="true" />
                 <inertial pos="-0.00967579325739618 2.35375539543725E-06 -3.01806687835748E-06" fullinertia="0.00031584 0.00036315 0.00036908 -0.00000005 0.00000004 0.00000002" mass="0.59730666" />

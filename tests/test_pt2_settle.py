@@ -264,13 +264,25 @@ class TestPt2Settle(unittest.TestCase):
         body_link_pos_w=foot_pos, root_link_quat_w=root_quat
       ),
     )
-    env = types.SimpleNamespace(scene={"robot": robot}, extras={"log": {}})
-    cost = foot_distance_penalty(env, min_distance=0.16, min_lateral_distance=0.17)
+    term = types.SimpleNamespace(
+      effective_stepping_speed=lambda: torch.tensor([0.0, 0.25, 0.25, 0.25])
+    )
+    env = types.SimpleNamespace(
+      scene={"robot": robot},
+      extras={"log": {}},
+      command_manager=types.SimpleNamespace(get_term=lambda _name: term),
+    )
+    cost = foot_distance_penalty(env, min_distance=0.17, min_lateral_distance=0.18)
     self.assertAlmostEqual(cost[0].item(), 0.0, places=6)
-    self.assertAlmostEqual(cost[1].item(), 0.05, places=5)
-    self.assertAlmostEqual(cost[2].item(), 0.05, places=5)
+    self.assertAlmostEqual(cost[1].item(), 0.06, places=5)
+    self.assertAlmostEqual(cost[2].item(), 0.06, places=5)
     self.assertGreater(cost[3].item(), cost[1].item())
     self.assertIn("Settle/foot_lateral_gap_m", env.extras["log"])
+    self.assertIn("Settle/moving_foot_lateral_gap_m", env.extras["log"])
+    self.assertLess(
+      env.extras["log"]["Settle/moving_foot_lateral_gap_m"].item(),
+      env.extras["log"]["Settle/foot_lateral_gap_m"].item(),
+    )
 
 
 if __name__ == "__main__":
