@@ -81,3 +81,13 @@ class TestBackwardLanding(unittest.TestCase):
     self.assertEqual(self.step()[1].sum(), 0)
     self.force[:, 1, :] = 900  # same foot returns within the lockout
     self.assertEqual(self.step()[2].sum(), 0)
+
+  def test_clock_free_phase_none_gates_only_recent_touchdown(self):
+    self.phase = None
+    gate, _, _ = self.step()
+    torch.testing.assert_close(gate, torch.ones(2, 2))
+    self.swing()
+    self.force[0, 0, 0] = 800
+    gate, _, _ = self.step()
+    # Landed left foot on env 0 is locked out (0), opposite foot & env 1 stay open (1).
+    torch.testing.assert_close(gate, torch.tensor([[0.0, 1.0], [1.0, 1.0]]))

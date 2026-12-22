@@ -7,7 +7,13 @@ import torch
 
 from src.assets.robots.pt2.pt2_constants import PT2_JOINT_NAMES
 from src.tasks.settle.command import excess_force
-from src.tasks.settle.gait import FEET, foot_distance_penalty, gait_terms
+from src.tasks.settle.env_cfg import pt2_settle_env_cfg
+from src.tasks.settle.gait import (
+  FEET,
+  clock_free_gait_terms,
+  foot_distance_penalty,
+  gait_terms,
+)
 from src.tasks.settle.mdp import arm_nullspace_regularization, unloaded_arm_posture
 from src.tasks.settle.rl import SettleActorCritic, SettleExport, SettlePPO
 from src.tasks.settle.symmetry import _mirror_privileged_command
@@ -283,6 +289,50 @@ class TestPt2Settle(unittest.TestCase):
       env.extras["log"]["Settle/moving_foot_lateral_gap_m"].item(),
       env.extras["log"]["Settle/foot_lateral_gap_m"].item(),
     )
+
+  def test_env_cfg_has_no_gait_phase_leakage(self):
+    cfg = pt2_settle_env_cfg(play=False)
+    self.assertNotIn("gait_phase", cfg.observations["actor"].terms)
+    self.assertNotIn("gait_phase", cfg.observations["critic"].terms)
+    self.assertIsNone(cfg.commands["twist"].gait_phase)
+    self.assertNotIn("gait_phase_contact", cfg.rewards)
+    self.assertIn("clock_free_gait", cfg.rewards)
+
+  def test_clock_free_gait_terms_rewards_standing_and_clean_steps(self):
+    # Env 0: standing with both feet planted -> high standing bonus
+    # Env 1: standing with one foot lifted (idle fidgeting) -> lower
+    # Env 2: moving cleanly in single support with 0.20s symmetric touchdown -> highest
+    # Env 3: moving shuffling in double stance with 0.02s touchdown -> lowest
+    contact = torch.tensor(
+      [[True, True], [True, False], [True, False], [True, True]]
+    )
+    sole_speed = torch.tensor(
+      [[0.0, 0.0], [0.0, 0.0], [0.01, 0.3], [0.25, 0.25]]
+    )
+    first_contact = torch.tensor(
+      [[False, False], [False, False], [True, False], [True, False]]
+    )
+    last_air = torch.tensor(
+      [[0.0, 0.0], [0.0, 0.0], [0.20, 0.20], [0.02, 0.18]]
+    )
+    last_contact = torch.tensor(
+      [[1.0, 1.0], [1.0, 0.0], [0.30, 0.30], [0.05, 0.50]]
+    )
+    active = torch.tensor([False, False, True, True])
+    progress = torch.tensor([0.0, 0.0, 1.0, 1.0])
+    rew, sym, _ = clock_free_gait_terms(
+      contact=contact,
+      sole_speed=sole_speed,
+      first_contact=first_contact,
+      last_air_time=last_air,
+      last_contact_time=last_contact,
+      active=active,
+      progress=progress,
+      step_dt=0.02,
+    )
+    self.assertGreater(rew[0].item(), rew[1].item())
+    self.assertGreater(rew[2].item(), rew[3].item())
+    self.assertGreater(sym[2].item(), sym[3].item())
 
 
 if __name__ == "__main__":

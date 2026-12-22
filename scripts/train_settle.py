@@ -60,7 +60,8 @@ def checkpoint_stage(path: Path) -> Stage:
 
 
 def launch_tensorboard(log_root: Path, port: int, host: str) -> subprocess.Popen | None:
-  tb_bin = shutil.which("tensorboard")
+  venv_tb = Path(sys.executable).with_name("tensorboard")
+  tb_bin = str(venv_tb) if venv_tb.is_file() else shutil.which("tensorboard")
   cmd = (
     [tb_bin, "--logdir", str(log_root), "--port", str(port), "--host", host]
     if tb_bin

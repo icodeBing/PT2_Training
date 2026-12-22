@@ -481,13 +481,19 @@ class BackwardLanding:
     event = rebound & ~self.bounced
     self.bounced = self.bounced | event
 
-    # Complement of the 60% stance schedule. Left swing is centered at
-    # 0.25 and right swing at 0.75. Fade around each edge over 0.05 cycles.
-    left = (phase - 0.25).abs()
-    left = torch.minimum(left, 1.0 - left)
-    distance = torch.stack((left, 0.5 - left), dim=1)
-    gate = ((0.225 - distance) / 0.05).clamp(0, 1)
-    gate = torch.where(back, gate * (~recent), 1.0)
+    # In clock-free mode (phase is None), suppress swing lift reward during the
+    # post-touchdown lockout window (~recent) so backward steps cannot farm
+    # clearance by rebounding right after landing.
+    if phase is None:
+      gate = torch.where(back, (~recent).to(height.dtype), 1.0)
+    else:
+      # Complement of the 60% stance schedule. Left swing is centered at
+      # 0.25 and right swing at 0.75. Fade around each edge over 0.05 cycles.
+      left = (phase - 0.25).abs()
+      left = torch.minimum(left, 1.0 - left)
+      distance = torch.stack((left, 0.5 - left), dim=1)
+      gate = ((0.225 - distance) / 0.05).clamp(0, 1)
+      gate = torch.where(back, gate * (~recent), 1.0)
 
     # Sum each event only once. Ratio of summed bounces / touchdowns gives
     # the rebound fraction, including when a landing spans rollout boundaries.
@@ -538,9 +544,12 @@ class SwingClearanceReward:
       hist = self.feet.sensor.data.force_history
       if hist is None or hist.shape[2] < self.landing.decimation:
         raise RuntimeError("SETTLE needs one policy step of foot force history")
+      phase = (
+        self.term.gait_phase if self.term.cfg.gait_phase is not None else None
+      )
       self._landing_terms = self.landing.update(
         hist[:, self.feet.sensor_ids, :self.landing.decimation, 2],
-        self.feet.body_weight, self._sample[0], self.term.gait_phase,
+        self.feet.body_weight, self._sample[0], phase,
         self.term.backward_mode, env.extras["log"],
       )
       self._landing_step = env.common_step_counter
@@ -612,3 +621,139 @@ class SwingClearanceReward:
       new_peaks * moving_td
     ).sum() / moving_td.sum().clamp_min(1)
     return reward
+
+
+def clock_free_gait_terms(
+  contact: torch.Tensor,
+  sole_speed: torch.Tensor,
+  first_contact: torch.Tensor,
+  last_air_time: torch.Tensor,
+  last_contact_time: torch.Tensor,
+  active: torch.Tensor,
+  progress: torch.Tensor,
+  step_dt: float,
+  *,
+  single_support_weight: float = 1.0,
+  air_time_weight: float = 1.5,
+  double_stance_weight: float = 0.5,
+  symmetry_weight: float = 0.4,
+  stand_still_weight: float = 1.0,
+  air_time_min_s: float = 0.14,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Clock-free stepping & standing stability shaping without any phase oscillator.
+
+  When active (translating or turning in place):
+    - Rewards single-leg stance gated by forward/yaw progress.
+    - Applies bidirectional dt-normalized touchdown air-time shaping (penalizes
+      micro-shuffling below ``air_time_min_s`` and rewards crisp steps above it).
+    - Penalizes dragging both feet on the ground.
+    - Rewards balanced left/right air-time and contact-time cadence.
+  When inactive (standing below safe force threshold with no RC turn):
+    - Rewards solid two-foot ground contact so PT2 plants cleanly without idle tapping.
+  """
+  dtype = sole_speed.dtype
+  active_f = active.to(dtype)
+  num_contacts = contact.sum(dim=-1)
+
+  # 1. Single-leg stance during active stepping/turning.
+  single_support = (num_contacts == 1).to(dtype) * progress
+
+  # 2. Bidirectional touchdown air-time (dt-normalized so single-frame events matter).
+  air_delta = (last_air_time - air_time_min_s).clamp(
+    -air_time_min_s, 0.15
+  ) * first_contact.to(dtype)
+  air_time_step = (
+    air_delta.clamp_min(0.0).sum(dim=-1) * progress
+    + air_delta.clamp_max(0.0).sum(dim=-1)
+  ) / max(float(step_dt), 1e-4)
+
+  # 3. Anti-dragging double-stance penalty while commanded to step.
+  double_stance_drag = (num_contacts == 2).to(dtype) * (sole_speed.mean(dim=-1) + 0.1)
+
+  # 4. Left/right cadence symmetry while stepping.
+  air_diff = (last_air_time[:, 0] - last_air_time[:, 1]).abs()
+  contact_diff = (last_contact_time[:, 0] - last_contact_time[:, 1]).abs()
+  cadence_sym = torch.exp(-2.0 * (air_diff + contact_diff))
+
+  moving_reward = (
+    single_support_weight * single_support
+    + air_time_weight * air_time_step
+    - double_stance_weight * double_stance_drag
+    + symmetry_weight * cadence_sym
+  )
+
+  # 5. Firm two-foot stance when standing still.
+  standing_reward = stand_still_weight * (num_contacts == 2).to(dtype)
+
+  total = active_f * moving_reward + (1.0 - active_f) * standing_reward
+  return total, cadence_sym, (num_contacts == 2).to(dtype)
+
+
+class ClockFreeGaitReward:
+  """Spontaneous omnidirectional & turn-in-place gait reward (no gait_phase clock)."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    del cfg
+    self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
+    self.feet = GaitFeet(env)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    *,
+    single_support_weight: float = 1.0,
+    air_time_weight: float = 1.5,
+    double_stance_weight: float = 0.5,
+    symmetry_weight: float = 0.4,
+    stand_still_weight: float = 1.0,
+    air_time_min_s: float = 0.14,
+    command_threshold_m_s: float = 0.05,
+  ) -> torch.Tensor:
+    target = self.term.body_velocity
+    target_speed = target.norm(dim=-1)
+    translating = target_speed > command_threshold_m_s
+    active = self.term.effective_stepping_speed() > command_threshold_m_s
+
+    _, sole_speed, _, contact, _ = self.feet.sample()
+    sensor = self.feet.sensor
+    first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
+    last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
+    last_contact_time = sensor.data.last_contact_time[:, self.feet.sensor_ids]
+
+    root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
+    direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+    fwd_progress = (
+      (root_vel * direction).sum(dim=-1) / target_speed.clamp_min(command_threshold_m_s)
+    ).clamp(0.0, 1.0)
+    target_wz = self.term.target_yaw_rate
+    root_wz = self.term.robot.data.root_link_ang_vel_w[:, 2]
+    yaw_progress = (
+      (root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)
+    ).clamp(0.0, 1.0)
+    progress = torch.where(translating, fwd_progress, yaw_progress)
+
+    total, cadence_sym, double_support = clock_free_gait_terms(
+      contact=contact,
+      sole_speed=sole_speed,
+      first_contact=first_contact,
+      last_air_time=last_air_time,
+      last_contact_time=last_contact_time,
+      active=active,
+      progress=progress,
+      step_dt=env.step_dt,
+      single_support_weight=single_support_weight,
+      air_time_weight=air_time_weight,
+      double_stance_weight=double_stance_weight,
+      symmetry_weight=symmetry_weight,
+      stand_still_weight=stand_still_weight,
+      air_time_min_s=air_time_min_s,
+    )
+
+    logs = env.extras["log"]
+    if active.any():
+      logs["Gait/moving_double_stance_fraction"] = double_support[active].mean()
+      logs["Gait/cadence_symmetry"] = cadence_sym[active].mean()
+    standing = ~active
+    if standing.any():
+      logs["Gait/stand_double_support_fraction"] = double_support[standing].mean()
+    return total

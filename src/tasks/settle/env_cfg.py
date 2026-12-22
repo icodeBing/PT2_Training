@@ -2,7 +2,8 @@
 
 Combines:
 - SETTLE upper-body compliance & admittance velocity targets (4 arm contact points),
-- PT2_gait's calibrated omnidirectional AdaptiveGaitPhase clock & contact schedule,
+- Clock-free spontaneous gait shaping (no force-driven gait_phase leakage in
+  observations, enabling true sensorless proprioceptive deployment),
 - Lower-body-only AMP observations (7 leg/pelvis links, excluding all 4 arm links)
   so human-like stepping style never fights upper-body compliance.
 """
@@ -38,13 +39,13 @@ from src.tasks.amp_loco.config.pt2_gait.pt2_base.env_cfgs import (
 from src.tasks.settle import mdp
 from src.tasks.settle.command import SettleCommandCfg
 from src.tasks.settle.gait import (
+  ClockFreeGaitReward,
   LowerBodyVariablePosture,
   SwingClearanceReward,
   foot_distance_penalty,
   landing_impact,
   touchdown_rebound,
 )
-from src.tasks.velocity.mdp import AdaptiveGaitPhaseCfg
 
 # Lower-body-only AMP body list (7 links): excludes all 4 arm links so the AMP
 # style discriminator guides natural upright stepping without resisting arm compliance.
@@ -57,31 +58,6 @@ PT2_LOWER_AMP_BODY_NAMES = (
   "right_knee_pitch_link",
   "right_ankle_roll_link",
 )
-
-
-def _pt2_settle_gait_phase_cfg() -> AdaptiveGaitPhaseCfg:
-  """PT2_gait's calibrated omnidirectional alternating gait phase oscillator."""
-  return AdaptiveGaitPhaseCfg(
-    kinematic_joint_names=("left_knee_pitch_joint", "right_knee_pitch_joint"),
-    kinematic_joint_signs=(1.0, 1.0),
-    cadence_offset=0.78,
-    cadence_slope=1.225,
-    cadence_range=(1.2, 2.0),
-    pure_lateral_cadence_scale=1.5,
-    pure_turn_cadence_scale=1.5,
-    forward_cadence_scale=1.3,
-    backward_cadence_scale=1.2,
-    turning_radius=0.15,
-    command_threshold=0.05,
-    min_joint_amplitude=0.08,
-    full_joint_amplitude=0.35,
-    correction_gain=0.75,
-    max_correction_rate=0.12,
-    stop_correction_rate=0.75,
-    zero_observation_when_inactive=True,
-    use_kinematic_correction=False,
-    restart_at_zero_on_activation=True,
-  )
 
 
 def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
@@ -97,10 +73,6 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
       noise=Unoise(n_min=-0.05, n_max=0.05),
     ),
     "command": ObservationTermCfg(func=mdp.safe_and_heading),
-    "gait_phase": ObservationTermCfg(
-      func=amp_mdp.gait_phase,
-      params={"command_name": "twist"},
-    ),
     "joint_pos": ObservationTermCfg(
       func=amp_mdp.joint_pos_rel,
       noise=Unoise(n_min=-0.01, n_max=0.01),
@@ -139,7 +111,6 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
     "base_ang_vel": deepcopy(actor_terms["base_ang_vel"]),
     "projected_gravity": deepcopy(actor_terms["projected_gravity"]),
     "command": ObservationTermCfg(func=mdp.privileged_following),
-    "gait_phase": deepcopy(actor_terms["gait_phase"]),
     "joint_pos": deepcopy(actor_terms["joint_pos"]),
     "joint_vel": deepcopy(actor_terms["joint_vel"]),
     "actions": deepcopy(actor_terms["actions"]),
@@ -187,13 +158,13 @@ def _soft_landing(env, sensor_name: str = "feet_ground_contact") -> object:
 
 
 def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-  """Build the PT2 SETTLE environment with PT2_gait phase clock & lower-body AMP."""
+  """Build the PT2 SETTLE environment with clock-free gait shaping & lower-body AMP."""
   cfg = pt2_env_cfg(play=play, startup_forward=False)
   cfg.episode_length_s = int(1e9) if play else 30.0
   cfg.commands = {
     "twist": SettleCommandCfg(
       debug_vis=play,
-      gait_phase=_pt2_settle_gait_phase_cfg(),
+      gait_phase=None,
     )
   }
   cfg.curriculum.clear()
@@ -265,22 +236,19 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       sensor.history_length = cfg.decimation
 
   cfg.rewards = {
-    # 1. Locomotion & phase-locked omnidirectional gait (dominant).
+    # 1. Locomotion & clock-free omnidirectional gait (no force-driven phase clock).
     "velocity": RewardTermCfg(func=mdp.tracking_velocity, weight=3.0),
-    "gait_phase_contact": RewardTermCfg(
-      func=amp_mdp.gait_phase_contact_schedule_speed_adaptive,
-      weight=8.0,
+    "clock_free_gait": RewardTermCfg(
+      func=ClockFreeGaitReward,
+      weight=2.5,
       params={
-        "sensor_name": "feet_ground_contact",
-        "command_name": "twist",
-        "walk_duty_factor": 0.60,
-        "run_duty_factor": 0.30,
-        "run_start_speed": 0.85,
-        "run_full_speed": 1.35,
-        "transition_width": 0.025,
-        "reward_margin": 0.10,
-        "activity_timeout": 1.0,
-        "foot_names": PT2_FOOT_BODY_NAMES,
+        "single_support_weight": 1.0,
+        "air_time_weight": 1.5,
+        "double_stance_weight": 0.5,
+        "symmetry_weight": 0.4,
+        "stand_still_weight": 1.0,
+        "air_time_min_s": 0.14,
+        "command_threshold_m_s": 0.05,
       },
     ),
     "swing_clearance": RewardTermCfg(
