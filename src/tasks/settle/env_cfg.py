@@ -245,7 +245,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "single_support_weight": 1.0,
         "air_time_weight": 1.5,
         "double_stance_weight": 0.5,
-        "symmetry_weight": 0.4,
+        "symmetry_weight": 1.2,
         "stand_still_weight": 1.0,
         "air_time_min_s": 0.14,
         "command_threshold_m_s": 0.05,

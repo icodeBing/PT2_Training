@@ -168,6 +168,9 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
     err / 0.20, torch.zeros_like(err), reduction="none"
   )
   stall = (1.0 - progress).clamp(0.0, 2.0)
+  # Penalize forward velocity lunging (>15% above target speed) to prevent
+  # big-stride overshoot followed by braking micro-steps under single-arm pull.
+  overshoot = (progress - 1.15).clamp(0.0, 1.5)
   # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping.
   turning_in_place = (~moving) & (term.target_yaw_rate.abs() > 0.15)
   rest_sigma = torch.where(turning_in_place, 0.08, 0.05)
@@ -191,7 +194,10 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
   )
   logs["Settle/reference_speed_m_s"] = speed.mean()
   logs["Settle/planar_load_N"] = term.applied_load.sum(dim=1)[:, :2].norm(dim=-1).mean()
-  return torch.where(moving, 6.0 * tracking - 2.0 * stall, rest) - contin_error
+  return (
+    torch.where(moving, 6.0 * tracking - 2.0 * stall - 1.5 * overshoot, rest)
+    - contin_error
+  )
 
 
 def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
@@ -210,11 +216,12 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
     )
 
   # Four-state adaptive heading reward:
-  # 1) Universal yaw-rate tracking (RC turn-in-place, RC steer, auto-turn, or 0 at rest/backstep).
+  # 1) Tight yaw-rate tracking (0.20 rad/s kernel + strong spike penalty) resists
+  #    single-arm eccentric yaw torque during single-leg stance.
   # 2) In auto-turn mode: bonus for aligning body forward to pull velocity.
   # 3) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
-  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.30**2) - 0.5 * wz_err.square().clamp(
-    max=4.0
+  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.20**2) - 1.5 * wz_err.square().clamp(
+    max=9.0
   )
   align_bonus = torch.exp(-term.pull_angle_error.square() / 0.35**2)
   hold_huber = torch.where(err < 1.0, err.square(), 2.0 * err - 1.0).clamp(max=3.0)

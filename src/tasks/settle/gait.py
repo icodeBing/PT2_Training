@@ -636,7 +636,7 @@ def clock_free_gait_terms(
   single_support_weight: float = 1.0,
   air_time_weight: float = 1.5,
   double_stance_weight: float = 0.5,
-  symmetry_weight: float = 0.4,
+  symmetry_weight: float = 1.2,
   stand_still_weight: float = 1.0,
   air_time_min_s: float = 0.14,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -645,7 +645,8 @@ def clock_free_gait_terms(
   When active (translating or turning in place):
     - Rewards single-leg stance gated by forward/yaw progress.
     - Applies bidirectional dt-normalized touchdown air-time shaping (penalizes
-      micro-shuffling below ``air_time_min_s`` and rewards crisp steps above it).
+      micro-shuffling below ``air_time_min_s`` and over-long lunging swings above
+      0.28 s, while rewarding crisp 0.16-0.24 s steps).
     - Penalizes dragging both feet on the ground.
     - Rewards balanced left/right air-time and contact-time cadence.
   When inactive (standing below safe force threshold with no RC turn):
@@ -658,22 +659,24 @@ def clock_free_gait_terms(
   # 1. Single-leg stance during active stepping/turning.
   single_support = (num_contacts == 1).to(dtype) * progress
 
-  # 2. Bidirectional touchdown air-time (dt-normalized so single-frame events matter).
+  # 2. Bidirectional touchdown air-time with lunging cap (>0.28 s penalized).
   air_delta = (last_air_time - air_time_min_s).clamp(
-    -air_time_min_s, 0.15
+    -air_time_min_s, 0.09
   ) * first_contact.to(dtype)
+  over_air = (last_air_time - 0.28).clamp(0.0, 0.20) * first_contact.to(dtype)
   air_time_step = (
     air_delta.clamp_min(0.0).sum(dim=-1) * progress
     + air_delta.clamp_max(0.0).sum(dim=-1)
+    - over_air.sum(dim=-1)
   ) / max(float(step_dt), 1e-4)
 
   # 3. Anti-dragging double-stance penalty while commanded to step.
   double_stance_drag = (num_contacts == 2).to(dtype) * (sole_speed.mean(dim=-1) + 0.1)
 
-  # 4. Left/right cadence symmetry while stepping.
+  # 4. Left/right cadence symmetry while stepping (suppresses big-step + micro-steps).
   air_diff = (last_air_time[:, 0] - last_air_time[:, 1]).abs()
   contact_diff = (last_contact_time[:, 0] - last_contact_time[:, 1]).abs()
-  cadence_sym = torch.exp(-2.0 * (air_diff + contact_diff))
+  cadence_sym = torch.exp(-3.0 * (air_diff + contact_diff))
 
   moving_reward = (
     single_support_weight * single_support
@@ -704,7 +707,7 @@ class ClockFreeGaitReward:
     single_support_weight: float = 1.0,
     air_time_weight: float = 1.5,
     double_stance_weight: float = 0.5,
-    symmetry_weight: float = 0.4,
+    symmetry_weight: float = 1.2,
     stand_still_weight: float = 1.0,
     air_time_min_s: float = 0.14,
     command_threshold_m_s: float = 0.05,

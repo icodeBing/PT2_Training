@@ -334,6 +334,19 @@ class TestPt2Settle(unittest.TestCase):
     self.assertGreater(rew[2].item(), rew[3].item())
     self.assertGreater(sym[2].item(), sym[3].item())
 
+    # Verify over-long lunging swing (0.40 s) scores strictly lower than crisp 0.22 s step.
+    lunge_rew, _, _ = clock_free_gait_terms(
+      contact=torch.tensor([[True, False], [True, False]]),
+      sole_speed=torch.tensor([[0.01, 0.3], [0.01, 0.3]]),
+      first_contact=torch.tensor([[True, False], [True, False]]),
+      last_air_time=torch.tensor([[0.22, 0.22], [0.40, 0.40]]),
+      last_contact_time=torch.tensor([[0.30, 0.30], [0.30, 0.30]]),
+      active=torch.tensor([True, True]),
+      progress=torch.tensor([1.0, 1.0]),
+      step_dt=0.02,
+    )
+    self.assertGreater(lunge_rew[0].item(), lunge_rew[1].item())
+
 
 if __name__ == "__main__":
   unittest.main()
