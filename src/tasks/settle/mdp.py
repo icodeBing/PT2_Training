@@ -216,11 +216,13 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
     )
 
   # Four-state adaptive heading reward:
-  # 1) Tight yaw-rate tracking (0.20 rad/s kernel + strong spike penalty) resists
-  #    single-arm eccentric yaw torque during single-leg stance.
+  # 1) Yaw-rate tracking with a 0.28 rad/s deadband on the quadratic penalty:
+  #    allows natural pelvic counter-yaw during fluid bipedal strides while still
+  #    crushing single-arm eccentric yaw spikes (>0.5 rad/s).
   # 2) In auto-turn mode: bonus for aligning body forward to pull velocity.
   # 3) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
-  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.20**2) - 1.5 * wz_err.square().clamp(
+  excess_wz = (wz_err.abs() - 0.28).clamp_min(0.0)
+  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.28**2) - 1.5 * excess_wz.square().clamp(
     max=9.0
   )
   align_bonus = torch.exp(-term.pull_angle_error.square() / 0.35**2)

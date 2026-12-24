@@ -633,20 +633,25 @@ def clock_free_gait_terms(
   progress: torch.Tensor,
   step_dt: float,
   *,
+  peak_heights: torch.Tensor | None = None,
+  min_peak_height_m: float = 0.035,
   single_support_weight: float = 1.0,
   air_time_weight: float = 1.5,
   double_stance_weight: float = 0.5,
-  symmetry_weight: float = 1.2,
+  symmetry_weight: float = 0.8,
   stand_still_weight: float = 1.0,
-  air_time_min_s: float = 0.14,
+  air_time_min_s: float = 0.16,
+  air_time_max_s: float = 0.28,
+  over_air_start_s: float = 0.34,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Clock-free stepping & standing stability shaping without any phase oscillator.
 
   When active (translating or turning in place):
     - Rewards single-leg stance gated by forward/yaw progress.
-    - Applies bidirectional dt-normalized touchdown air-time shaping (penalizes
-      micro-shuffling below ``air_time_min_s`` and over-long lunging swings above
-      0.28 s, while rewarding crisp 0.16-0.24 s steps).
+    - Applies bidirectional dt-normalized touchdown air-time shaping: penalizes
+      choppy micro-steps below ``air_time_min_s``, gates positive reward by actual
+      swing peak clearance (preventing <1.5 cm micro-taps from farming touchdowns),
+      and penalizes extreme lunging above ``over_air_start_s``.
     - Penalizes dragging both feet on the ground.
     - Rewards balanced left/right air-time and contact-time cadence.
   When inactive (standing below safe force threshold with no RC turn):
@@ -659,24 +664,31 @@ def clock_free_gait_terms(
   # 1. Single-leg stance during active stepping/turning.
   single_support = (num_contacts == 1).to(dtype) * progress
 
-  # 2. Bidirectional touchdown air-time with lunging cap (>0.28 s penalized).
+  # 2. Lift-gated bidirectional touchdown air-time (0.16-0.32 s fluid stride window).
+  air_span = max(air_time_max_s - air_time_min_s, 0.05)
   air_delta = (last_air_time - air_time_min_s).clamp(
-    -air_time_min_s, 0.09
+    -air_time_min_s, air_span
   ) * first_contact.to(dtype)
-  over_air = (last_air_time - 0.28).clamp(0.0, 0.20) * first_contact.to(dtype)
+  if peak_heights is not None:
+    lift_gate = (peak_heights / max(min_peak_height_m, 1e-3)).clamp(0.0, 1.0)
+  else:
+    lift_gate = torch.ones_like(air_delta)
+  over_air = (last_air_time - over_air_start_s).clamp(0.0, 0.20) * first_contact.to(
+    dtype
+  )
   air_time_step = (
-    air_delta.clamp_min(0.0).sum(dim=-1) * progress
+    (air_delta.clamp_min(0.0) * lift_gate).sum(dim=-1) * progress
     + air_delta.clamp_max(0.0).sum(dim=-1)
-    - over_air.sum(dim=-1)
+    - 1.5 * over_air.sum(dim=-1)
   ) / max(float(step_dt), 1e-4)
 
   # 3. Anti-dragging double-stance penalty while commanded to step.
   double_stance_drag = (num_contacts == 2).to(dtype) * (sole_speed.mean(dim=-1) + 0.1)
 
-  # 4. Left/right cadence symmetry while stepping (suppresses big-step + micro-steps).
+  # 4. Left/right cadence symmetry while stepping.
   air_diff = (last_air_time[:, 0] - last_air_time[:, 1]).abs()
   contact_diff = (last_contact_time[:, 0] - last_contact_time[:, 1]).abs()
-  cadence_sym = torch.exp(-3.0 * (air_diff + contact_diff))
+  cadence_sym = torch.exp(-2.5 * (air_diff + contact_diff))
 
   moving_reward = (
     single_support_weight * single_support
@@ -699,6 +711,15 @@ class ClockFreeGaitReward:
     del cfg
     self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
     self.feet = GaitFeet(env)
+    self.peak_heights = torch.zeros(
+      env.num_envs, 2, device=env.device, dtype=torch.float32
+    )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    if env_ids is None:
+      self.peak_heights.zero_()
+    else:
+      self.peak_heights[env_ids] = 0.0
 
   def __call__(
     self,
@@ -707,9 +728,10 @@ class ClockFreeGaitReward:
     single_support_weight: float = 1.0,
     air_time_weight: float = 1.5,
     double_stance_weight: float = 0.5,
-    symmetry_weight: float = 1.2,
+    symmetry_weight: float = 0.8,
     stand_still_weight: float = 1.0,
-    air_time_min_s: float = 0.14,
+    air_time_min_s: float = 0.16,
+    min_peak_height_m: float = 0.035,
     command_threshold_m_s: float = 0.05,
   ) -> torch.Tensor:
     target = self.term.body_velocity
@@ -717,11 +739,21 @@ class ClockFreeGaitReward:
     translating = target_speed > command_threshold_m_s
     active = self.term.effective_stepping_speed() > command_threshold_m_s
 
-    _, sole_speed, _, contact, _ = self.feet.sample()
+    clearance, sole_speed, _, contact, _ = self.feet.sample()
+    just_reset = env.episode_length_buf <= 1
+    if just_reset.any():
+      self.peak_heights[just_reset] = 0.0
+    height = clearance.clamp_min(0.0)
+    peaks_at_step = torch.where(
+      ~contact, torch.maximum(self.peak_heights, height), self.peak_heights
+    )
     sensor = self.feet.sensor
     first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
     last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
     last_contact_time = sensor.data.last_contact_time[:, self.feet.sensor_ids]
+    self.peak_heights = torch.where(
+      first_contact, torch.zeros_like(peaks_at_step), peaks_at_step
+    )
 
     root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
@@ -744,6 +776,8 @@ class ClockFreeGaitReward:
       active=active,
       progress=progress,
       step_dt=env.step_dt,
+      peak_heights=peaks_at_step,
+      min_peak_height_m=min_peak_height_m,
       single_support_weight=single_support_weight,
       air_time_weight=air_time_weight,
       double_stance_weight=double_stance_weight,

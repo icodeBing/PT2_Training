@@ -61,7 +61,7 @@ PT2_LOWER_AMP_BODY_NAMES = (
 
 
 def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
-  """Proprioceptive actor (5-frame), privileged critic (3-frame), lower-body AMP (1-frame)."""
+  """Proprioceptive actor (10-frame / 0.20 s), privileged critic (3-frame), lower-body AMP (1-frame)."""
   actor_terms = {
     "base_ang_vel": ObservationTermCfg(
       func=amp_mdp.builtin_sensor,
@@ -131,7 +131,7 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
 
   return {
     "actor": _observation_group_cfg(
-      actor_terms, history_length=5, enable_corruption=not play
+      actor_terms, history_length=10, enable_corruption=not play
     ),
     "critic": _observation_group_cfg(
       critic_terms, history_length=3, enable_corruption=False
@@ -245,9 +245,10 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "single_support_weight": 1.0,
         "air_time_weight": 1.5,
         "double_stance_weight": 0.5,
-        "symmetry_weight": 1.2,
+        "symmetry_weight": 0.8,
         "stand_still_weight": 1.0,
-        "air_time_min_s": 0.14,
+        "air_time_min_s": 0.16,
+        "min_peak_height_m": 0.035,
         "command_threshold_m_s": 0.05,
       },
     ),
@@ -279,8 +280,8 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
-      weight=-30.0,
-      params={"min_distance": 0.17, "min_lateral_distance": 0.18},
+      weight=-15.0,
+      params={"min_distance": 0.15, "min_lateral_distance": 0.15},
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,

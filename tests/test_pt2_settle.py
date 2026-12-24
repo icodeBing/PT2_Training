@@ -294,6 +294,7 @@ class TestPt2Settle(unittest.TestCase):
     cfg = pt2_settle_env_cfg(play=False)
     self.assertNotIn("gait_phase", cfg.observations["actor"].terms)
     self.assertNotIn("gait_phase", cfg.observations["critic"].terms)
+    self.assertEqual(cfg.observations["actor"].history_length, 10)
     self.assertIsNone(cfg.commands["twist"].gait_phase)
     self.assertNotIn("gait_phase_contact", cfg.rewards)
     self.assertIn("clock_free_gait", cfg.rewards)
@@ -301,7 +302,7 @@ class TestPt2Settle(unittest.TestCase):
   def test_clock_free_gait_terms_rewards_standing_and_clean_steps(self):
     # Env 0: standing with both feet planted -> high standing bonus
     # Env 1: standing with one foot lifted (idle fidgeting) -> lower
-    # Env 2: moving cleanly in single support with 0.20s symmetric touchdown -> highest
+    # Env 2: moving cleanly in single support with 0.24s symmetric touchdown -> highest
     # Env 3: moving shuffling in double stance with 0.02s touchdown -> lowest
     contact = torch.tensor(
       [[True, True], [True, False], [True, False], [True, True]]
@@ -313,7 +314,7 @@ class TestPt2Settle(unittest.TestCase):
       [[False, False], [False, False], [True, False], [True, False]]
     )
     last_air = torch.tensor(
-      [[0.0, 0.0], [0.0, 0.0], [0.20, 0.20], [0.02, 0.18]]
+      [[0.0, 0.0], [0.0, 0.0], [0.24, 0.24], [0.02, 0.18]]
     )
     last_contact = torch.tensor(
       [[1.0, 1.0], [1.0, 0.0], [0.30, 0.30], [0.05, 0.50]]
@@ -329,23 +330,28 @@ class TestPt2Settle(unittest.TestCase):
       active=active,
       progress=progress,
       step_dt=0.02,
+      peak_heights=torch.tensor(
+        [[0.0, 0.0], [0.0, 0.0], [0.045, 0.0], [0.005, 0.0]]
+      ),
     )
     self.assertGreater(rew[0].item(), rew[1].item())
     self.assertGreater(rew[2].item(), rew[3].item())
     self.assertGreater(sym[2].item(), sym[3].item())
 
-    # Verify over-long lunging swing (0.40 s) scores strictly lower than crisp 0.22 s step.
-    lunge_rew, _, _ = clock_free_gait_terms(
-      contact=torch.tensor([[True, False], [True, False]]),
-      sole_speed=torch.tensor([[0.01, 0.3], [0.01, 0.3]]),
-      first_contact=torch.tensor([[True, False], [True, False]]),
-      last_air_time=torch.tensor([[0.22, 0.22], [0.40, 0.40]]),
-      last_contact_time=torch.tensor([[0.30, 0.30], [0.30, 0.30]]),
-      active=torch.tensor([True, True]),
-      progress=torch.tensor([1.0, 1.0]),
+    # Verify micro-tap (0.005 m peak) cannot farm air-time, and extreme lunge (0.45 s) is penalized.
+    quality_rew, _, _ = clock_free_gait_terms(
+      contact=torch.tensor([[True, False], [True, False], [True, False]]),
+      sole_speed=torch.tensor([[0.01, 0.3], [0.01, 0.3], [0.01, 0.3]]),
+      first_contact=torch.tensor([[True, False], [True, False], [True, False]]),
+      last_air_time=torch.tensor([[0.24, 0.24], [0.24, 0.24], [0.45, 0.45]]),
+      last_contact_time=torch.tensor([[0.30, 0.30], [0.30, 0.30], [0.30, 0.30]]),
+      active=torch.tensor([True, True, True]),
+      progress=torch.tensor([1.0, 1.0, 1.0]),
       step_dt=0.02,
+      peak_heights=torch.tensor([[0.045, 0.0], [0.005, 0.0], [0.045, 0.0]]),
     )
-    self.assertGreater(lunge_rew[0].item(), lunge_rew[1].item())
+    self.assertGreater(quality_rew[0].item(), quality_rew[1].item())
+    self.assertGreater(quality_rew[0].item(), quality_rew[2].item())
 
 
 if __name__ == "__main__":

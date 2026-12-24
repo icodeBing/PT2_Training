@@ -840,7 +840,7 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   amp_body_names: tuple[str, ...] = PT2_LOWER_AMP_BODY_NAMES
   amp_anchor_name: str = PT2_ANCHOR_NAME
   amp_reward_coef: float = 1.0
-  amp_task_reward_lerp: float = 0.65
+  amp_task_reward_lerp: float = 0.55
   amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
   amp_replay_buffer_size: int = 100_000
   mirror_loss_coef: float = 1.0
@@ -892,7 +892,7 @@ def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:
     amp_body_names=PT2_LOWER_AMP_BODY_NAMES,
     amp_anchor_name=PT2_ANCHOR_NAME,
     amp_reward_coef=1.0,
-    amp_task_reward_lerp=0.65,
+    amp_task_reward_lerp=0.55,
     amp_discr_hidden_dims=(512, 256),
     amp_replay_buffer_size=100_000,
   )
