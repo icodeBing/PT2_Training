@@ -26,10 +26,18 @@ from rsl_rl.runners.on_policy_runner import (
 from rsl_rl.storage import ReplayBuffer
 from rsl_rl.utils import AMPLoader, Normalizer, resolve_nn_activation, store_code_state
 
-from src.tasks.amp_loco.config.pt2_gait.constants import PT2_GAIT_MOTION_DIR
+from pathlib import Path
+
+from src import SRC_PATH
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import PT2_ANCHOR_NAME
 from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES
 from src.tasks.settle.symmetry import SettleMirrorHelper
+
+# Walk-only lower-body AMP motion library (excludes 0.8-1.23 m/s running clips
+# 127_04/127_06/C12_run/C17_run so AMP never rewards 2x-speed forward lunging).
+PT2_SETTLE_MOTION_DIR = str(
+  Path(SRC_PATH) / "assets" / "motions" / "pt2" / "pt2_settle_walk"
+)
 
 Stage = Literal["teacher", "adapt", "finetune"]
 STAGES: tuple[Stage, ...] = ("teacher", "adapt", "finetune")
@@ -836,7 +844,7 @@ class SettleActorCfg(RslRlModelCfg):
 class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   """Runner config carrying lower-body-only AMP settings for PT2 SETTLE."""
 
-  amp_motion_files: str = PT2_GAIT_MOTION_DIR
+  amp_motion_files: str = PT2_SETTLE_MOTION_DIR
   amp_body_names: tuple[str, ...] = PT2_LOWER_AMP_BODY_NAMES
   amp_anchor_name: str = PT2_ANCHOR_NAME
   amp_reward_coef: float = 1.0
@@ -888,7 +896,7 @@ def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:
     if stage == "teacher"
     else (10_000 if stage == "adapt" else 20_000),
     upload_model=False,
-    amp_motion_files=PT2_GAIT_MOTION_DIR,
+    amp_motion_files=PT2_SETTLE_MOTION_DIR,
     amp_body_names=PT2_LOWER_AMP_BODY_NAMES,
     amp_anchor_name=PT2_ANCHOR_NAME,
     amp_reward_coef=1.0,

@@ -15,7 +15,13 @@ from src.tasks.settle.gait import (
   gait_terms,
 )
 from src.tasks.settle.mdp import arm_nullspace_regularization, unloaded_arm_posture
-from src.tasks.settle.rl import SettleActorCritic, SettleExport, SettlePPO
+from src.tasks.settle.rl import (
+  PT2_SETTLE_MOTION_DIR,
+  SettleActorCritic,
+  SettleExport,
+  SettlePPO,
+  pt2_settle_ppo_cfg,
+)
 from src.tasks.settle.symmetry import _mirror_privileged_command
 
 
@@ -352,6 +358,30 @@ class TestPt2Settle(unittest.TestCase):
     )
     self.assertGreater(quality_rew[0].item(), quality_rew[1].item())
     self.assertGreater(quality_rew[0].item(), quality_rew[2].item())
+
+  def test_settle_amp_motion_dir_excludes_running_clips(self):
+    from pathlib import Path
+
+    rl_cfg = pt2_settle_ppo_cfg("teacher")
+    self.assertEqual(rl_cfg.amp_motion_files, PT2_SETTLE_MOTION_DIR)
+    motion_dir = Path(PT2_SETTLE_MOTION_DIR)
+    self.assertTrue(motion_dir.is_dir())
+    names = {p.name for p in motion_dir.glob("*.npz")}
+    self.assertEqual(len(names), 16)
+    for forbidden in (
+      "127_04_stageii.npz",
+      "127_06_stageii.npz",
+      "C12_-_run_turn_left_45_stageii.npz",
+      "C17_-_run_change_direction_stageii.npz",
+    ):
+      self.assertNotIn(forbidden, names)
+    for required in (
+      "A1_-_Stand_stageii.npz",
+      "B15_forward_only_stageii.npz",
+      "backward_slow_small_step.npz",
+    ):
+      self.assertIn(required, names)
+      self.assertTrue((motion_dir / required).resolve().is_file())
 
 
 if __name__ == "__main__":

@@ -168,9 +168,9 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
     err / 0.20, torch.zeros_like(err), reduction="none"
   )
   stall = (1.0 - progress).clamp(0.0, 2.0)
-  # Penalize forward velocity lunging (>15% above target speed) to prevent
-  # big-stride overshoot followed by braking micro-steps under single-arm pull.
-  overshoot = (progress - 1.15).clamp(0.0, 1.5)
+  # Strongly penalize forward velocity lunging (>10% above target speed) to eliminate
+  # periodic 0.7-0.9 m/s forward surges followed by braking micro-steps.
+  overshoot = (progress - 1.10).clamp(0.0, 2.0)
   # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping.
   turning_in_place = (~moving) & (term.target_yaw_rate.abs() > 0.15)
   rest_sigma = torch.where(turning_in_place, 0.08, 0.05)
@@ -195,7 +195,7 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
   logs["Settle/reference_speed_m_s"] = speed.mean()
   logs["Settle/planar_load_N"] = term.applied_load.sum(dim=1)[:, :2].norm(dim=-1).mean()
   return (
-    torch.where(moving, 6.0 * tracking - 2.0 * stall - 1.5 * overshoot, rest)
+    torch.where(moving, 6.0 * tracking - 2.0 * stall - 3.0 * overshoot, rest)
     - contin_error
   )
 
