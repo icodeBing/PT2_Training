@@ -83,9 +83,13 @@ def balance_factor(env: ManagerBasedRlEnv) -> torch.Tensor:
   return torch.exp(-height_error.square() / 0.07**2 - tilt / 0.18**2)
 
 
-def base_orientation_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Direct squared tilt penalty to keep PT2 torso upright under external pull."""
-  return env.scene["robot"].data.projected_gravity_b[:, :2].square().sum(dim=-1)
+def base_orientation_l2(
+  env: ManagerBasedRlEnv, roll_deadband_rad: float = 0.06
+) -> torch.Tensor:
+  """Keep the original tilt cost, adding lateral restraint beyond normal sway."""
+  gravity = env.scene["robot"].data.projected_gravity_b
+  roll = torch.atan2(gravity[:, 1].abs(), -gravity[:, 2])
+  return gravity[:, :2].square().sum(-1) + (roll - roll_deadband_rad).clamp_min(0).square()
 
 
 def low_root_height(env: ManagerBasedRlEnv, minimum_fraction: float) -> torch.Tensor:
@@ -280,6 +284,24 @@ _SHOULDER_PITCH_ROLL_JOINTS = (
 )
 
 
+def _arm_state(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
+  """Joint indices [2, 4] and loaded/recovering mask [N, 2], left first."""
+  robot = env.scene["robot"]
+  ids = getattr(env, "_settle_arm_joint_ids", None)
+  if ids is None:
+    ids = torch.tensor(
+      [
+        [robot.joint_names.index(n) for n in side]
+        for side in (_LEFT_ARM_JOINTS, _RIGHT_ARM_JOINTS)
+      ],
+      device=env.device,
+    )
+    env._settle_arm_joint_ids = ids
+  term = settle(env)
+  active = term.mask | (term.offset.norm(dim=-1) > 0.005)
+  return ids, active[:, :2] | active[:, 2:]
+
+
 def unloaded_arm_posture(
   env: ManagerBasedRlEnv,
   std: float = 0.25,
@@ -292,36 +314,11 @@ def unloaded_arm_posture(
   that gradients never saturate at large deviations and the policy cannot use an
   unloaded arm as a stiff counterweight rod.
   """
-  term = settle(env)
-  robot = env.scene["robot"]
-  cache = getattr(env, "_settle_arm_joint_ids", None)
-  if cache is None:
-    left_ids = torch.tensor(
-      [robot.joint_names.index(n) for n in _LEFT_ARM_JOINTS],
-      device=env.device,
-      dtype=torch.long,
-    )
-    right_ids = torch.tensor(
-      [robot.joint_names.index(n) for n in _RIGHT_ARM_JOINTS],
-      device=env.device,
-      dtype=torch.long,
-    )
-    cache = (left_ids, right_ids)
-    env._settle_arm_joint_ids = cache
-  left_ids, right_ids = cache
-  q_err = robot.data.joint_pos - robot.data.default_joint_pos
-  left_err = q_err[:, left_ids].square().mean(dim=-1)
-  right_err = q_err[:, right_ids].square().mean(dim=-1)
-  offset_norm = term.offset.norm(dim=-1)
-  left_loaded = (
-    term.mask[:, 0] | term.mask[:, 2] | (offset_norm[:, 0] > 0.005) | (offset_norm[:, 2] > 0.005)
-  )
-  right_loaded = (
-    term.mask[:, 1] | term.mask[:, 3] | (offset_norm[:, 1] > 0.005) | (offset_norm[:, 3] > 0.005)
-  )
-  left_score = pos_scale * torch.exp(-left_err / (std * std)) - quad_scale * left_err.clamp(max=1.0)
-  right_score = pos_scale * torch.exp(-right_err / (std * std)) - quad_scale * right_err.clamp(max=1.0)
-  return (~left_loaded).float() * left_score + (~right_loaded).float() * right_score
+  ids, loaded = _arm_state(env)
+  data = env.scene["robot"].data
+  err = (data.joint_pos - data.default_joint_pos)[:, ids].square().mean(-1)
+  score = pos_scale * torch.exp(-err / std**2) - quad_scale * err.clamp(max=1.0)
+  return (score * ~loaded).sum(-1)
 
 
 def arm_nullspace_regularization(
@@ -362,15 +359,10 @@ def arm_nullspace_regularization(
   return yaw_cost + comfort_cost
 
 
-def arm_joint_vel_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
-  """Damp rapid arm flailing across all 8 arm joints without blocking slow compliance."""
-  robot = env.scene["robot"]
-  arm_ids = getattr(env, "_settle_all_arm_joint_ids", None)
-  if arm_ids is None:
-    arm_ids = torch.tensor(
-      [robot.joint_names.index(n) for n in (*_LEFT_ARM_JOINTS, *_RIGHT_ARM_JOINTS)],
-      device=env.device,
-      dtype=torch.long,
-    )
-    env._settle_all_arm_joint_ids = arm_ids
-  return robot.data.joint_vel[:, arm_ids].square().sum(dim=-1)
+def arm_joint_vel_l2(
+  env: ManagerBasedRlEnv, unloaded_scale: float = 3.0
+) -> torch.Tensor:
+  """Preserve baseline damping for each loaded or recovering arm."""
+  ids, loaded = _arm_state(env)
+  speed_sq = env.scene["robot"].data.joint_vel[:, ids].square().sum(-1)
+  return (speed_sq * torch.where(loaded, 1.0, unloaded_scale)).sum(-1)

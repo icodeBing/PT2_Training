@@ -30,7 +30,6 @@ from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import (
   PT2_AMP_BODY_NAMES,
   PT2_ANCHOR_NAME,
   PT2_FOOT_BODY_NAMES,
-  PT2_ROOT_NAME,
 )
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.env_cfgs import (
   _observation_group_cfg,
@@ -41,6 +40,7 @@ from src.tasks.settle.command import SettleCommandCfg
 from src.tasks.settle.gait import (
   ClockFreeGaitReward,
   LowerBodyVariablePosture,
+  StepQuality,
   SwingClearanceReward,
   foot_distance_penalty,
   landing_impact,
@@ -242,8 +242,10 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       func=ClockFreeGaitReward,
       weight=2.5,
       params={
-        "single_support_weight": 1.0,
-        "air_time_weight": 1.5,
+        "single_support_weight": 0.7,
+        "air_time_weight": 1.0,
+        "short_air_weight": 1.5,
+        "long_air_weight": 1.5,
         "double_stance_weight": 0.5,
         "symmetry_weight": 0.8,
         "stand_still_weight": 1.0,
@@ -254,11 +256,26 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "swing_clearance": RewardTermCfg(
       func=SwingClearanceReward,
-      weight=10.0,
+      weight=3.0,
       params={
-        "target_height_m": 0.055,
-        "height_std_m": 0.025,
+        "target_height_m": 0.045,
+        "max_height_m": 0.075,
         "command_threshold_m_s": 0.05,
+      },
+    ),
+    "step_quality": RewardTermCfg(
+      func=StepQuality,
+      weight=-1.0,
+      params={
+        "min_speed_m_s": 0.15,
+        # Allow mild heading corrections induced by an eccentric wrist pull.
+        "max_yaw_rate_rad_s": 0.25,
+        "settle_s": 0.5,
+        "min_peak_m": 0.030,
+        "low_peak_weight": 0.40,
+        "peak_symmetry_weight": 0.12,
+        "length_symmetry_weight": 0.16,
+        "air_symmetry_weight": 0.06,
       },
     ),
     "touchdown_rebound": RewardTermCfg(func=touchdown_rebound, weight=-3.0),
@@ -293,7 +310,9 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     # 2. Upright posture, balance, heading, and survival.
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
-    "base_orientation": RewardTermCfg(func=mdp.base_orientation_l2, weight=-3.0),
+    "base_orientation": RewardTermCfg(
+      func=mdp.base_orientation_l2, weight=-3.0, params={"roll_deadband_rad": 0.06}
+    ),
     "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.8),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
     "lower_body_pose": RewardTermCfg(
@@ -304,9 +323,11 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     # 3. Upper-body compliance, nullspace regularization & calm unloaded arm.
     "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.8),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
-    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=1.0),
+    "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=1.5),
     "arm_nullspace": RewardTermCfg(func=mdp.arm_nullspace_regularization, weight=-1.0),
-    "arm_joint_vel_l2": RewardTermCfg(func=mdp.arm_joint_vel_l2, weight=-0.01),
+    "arm_joint_vel_l2": RewardTermCfg(
+      func=mdp.arm_joint_vel_l2, weight=-0.01, params={"unloaded_scale": 3.0}
+    ),
     # 4. Basic safety & smoothness.
     "body_ang_vel": RewardTermCfg(func=_body_ang_vel_xy_l2, weight=-0.05),
     "lin_vel_z": RewardTermCfg(func=_lin_vel_z_l2, weight=-0.5),

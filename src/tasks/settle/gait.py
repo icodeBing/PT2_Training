@@ -516,18 +516,19 @@ def landing_impact(env: ManagerBasedRlEnv) -> torch.Tensor:
 
 
 class SwingClearanceReward:
-  """Clean positive swing-foot lift reward + Gait/* diagnostics without conflicting penalties."""
+  """Shared foot sample and touchdown history for all SETTLE gait rewards."""
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
-    if cfg.params.get("target_height_m", 0.055) <= 0.0:
-      raise ValueError("target_height_m must be positive.")
+    target = cfg.params.get("target_height_m", 0.045)
+    if not 0 < target < cfg.params.get("max_height_m", 0.075):
+      raise ValueError("Require 0 < target_height_m < max_height_m.")
     self.feet = GaitFeet(env)
-    self.landing = BackwardLanding(env.num_envs, env.device, env.physics_dt, env.cfg.decimation)
-    self._landing_step = -1
-    self.peak_heights = torch.zeros(
-      env.num_envs, 2, device=env.device, dtype=torch.float32
+    self.landing = BackwardLanding(
+      env.num_envs, env.device, env.physics_dt, env.cfg.decimation
     )
+    self._landing_step = -1
+    self.peak_heights = torch.zeros(env.num_envs, 2, device=env.device, dtype=torch.float32)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     self.landing.reset(env_ids)
@@ -538,19 +539,28 @@ class SwingClearanceReward:
       self.peak_heights[env_ids] = 0.0
 
   def landing_terms(self, env: ManagerBasedRlEnv):
-    # All three reward terms share a single update regardless of evaluation order.
+    # All reward terms share a single update regardless of evaluation order.
     if self._landing_step != env.common_step_counter:
       self._sample = self.feet.sample()
-      hist = self.feet.sensor.data.force_history
+      clearance, _, _, contact, _ = self._sample
+      sensor, ids = self.feet.sensor, self.feet.sensor_ids
+      self.first_contact = sensor.compute_first_contact(env.step_dt)[:, ids]
+      self.last_air_time = sensor.data.last_air_time[:, ids]
+      self.peaks_at_step = torch.where(
+        contact, self.peak_heights, torch.maximum(self.peak_heights, clearance)
+      )
+      self.peak_heights.copy_(torch.where(self.first_contact, 0.0, self.peaks_at_step))
+      hist = sensor.data.force_history
       if hist is None or hist.shape[2] < self.landing.decimation:
         raise RuntimeError("SETTLE needs one policy step of foot force history")
-      phase = (
-        self.term.gait_phase if self.term.cfg.gait_phase is not None else None
-      )
+      phase = self.term.gait_phase if self.term.cfg.gait_phase is not None else None
       self._landing_terms = self.landing.update(
-        hist[:, self.feet.sensor_ids, :self.landing.decimation, 2],
-        self.feet.body_weight, self._sample[0], phase,
-        self.term.backward_mode, env.extras["log"],
+        hist[:, self.feet.sensor_ids, : self.landing.decimation, 2],
+        self.feet.body_weight,
+        self._sample[0],
+        phase,
+        self.term.backward_mode,
+        env.extras["log"],
       )
       self._landing_step = env.common_step_counter
     return self._landing_terms
@@ -559,8 +569,8 @@ class SwingClearanceReward:
     self,
     env: ManagerBasedRlEnv,
     *,
-    target_height_m: float = 0.055,
-    height_std_m: float = 0.025,
+    target_height_m: float = 0.045,
+    max_height_m: float = 0.075,
     command_threshold_m_s: float = 0.05,
   ) -> torch.Tensor:
     target = self.term.body_velocity
@@ -569,22 +579,11 @@ class SwingClearanceReward:
     active = self.term.effective_stepping_speed() > command_threshold_m_s
     swing_gate, _, _ = self.landing_terms(env)
     clearance, sole_speed, load, contact, _ = self._sample
-    just_reset = env.episode_length_buf <= 1
-    if just_reset.any():
-      self.peak_heights[just_reset] = 0.0
-
     height = clearance.clamp_min(0.0)
-    in_air = ~contact
-    new_peaks = torch.where(in_air, torch.maximum(self.peak_heights, height), self.peak_heights)
-    sensor = self.feet.sensor
-    first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
-    last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
-    self.peak_heights = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
-
-    # Linear lift ramp from 0 -> target_height_m gives full gradient even at 1 mm
-    # clearance (unlike a narrow Gaussian centered at 5.5 cm) without over-lifting.
     swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
     lift_score = (height / target_height_m).clamp(0.0, 1.0)
+    # Above the soft ceiling, stop rewarding increasingly high kicks.
+    lift_score -= ((height - max_height_m) / target_height_m).clamp(0, 2).square()
     # Gate by translational progress when walking, or yaw-rate progress when turning in place.
     root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
@@ -593,9 +592,9 @@ class SwingClearanceReward:
     ).clamp(0.0, 1.0)
     target_wz = self.term.target_yaw_rate
     root_wz = self.term.robot.data.root_link_ang_vel_w[:, 2]
-    yaw_progress = (
-      (root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)
-    ).clamp(0.0, 1.0)
+    yaw_progress = ((root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)).clamp(
+      0.0, 1.0
+    )
     progress = torch.where(translating, fwd_progress, yaw_progress)
     reward = (lift_score * swing_gate * swinging.to(height.dtype)).sum(dim=-1) * progress
 
@@ -603,7 +602,7 @@ class SwingClearanceReward:
     moving_count = active.sum().clamp_min(1)
     support = ((load - 0.10) / 0.25).clamp(0.0, 1.0) * contact
     bearing = (support >= 0.5) & active.unsqueeze(-1)
-    moving_td = first_contact & active.unsqueeze(-1)
+    moving_td = self.first_contact & active.unsqueeze(-1)
     logs = env.extras["log"]
     logs["Gait/moving_loaded_slip_m_s"] = (
       sole_speed * bearing
@@ -615,12 +614,159 @@ class SwingClearanceReward:
       (contact.sum(-1) == 1) & active
     ).sum() / moving_count
     logs["Gait/moving_touchdown_air_time_s"] = (
-      last_air_time * moving_td
+      self.last_air_time * moving_td
     ).sum() / moving_td.sum().clamp_min(1)
     logs["Gait/moving_peak_height_m"] = (
-      new_peaks * moving_td
+      self.peaks_at_step * moving_td
     ).sum() / moving_td.sum().clamp_min(1)
     return reward
+
+
+class StepQuality:
+  """Compare consecutive landings during steady forward pulls, without a clock."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    if cfg.params.get("min_peak_m", 0.030) <= 0:
+      raise ValueError("min_peak_m must be positive.")
+    self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
+    self.dt = env.step_dt
+    self.steady_steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+    self.last_mask = torch.zeros_like(self.term.mask)
+    self.reference = torch.zeros_like(self.term.body_velocity)
+    self.last_side = torch.zeros(env.num_envs, 2, dtype=torch.bool, device=env.device)
+    self.last_step = torch.zeros(env.num_envs, 3, device=env.device)
+    self.age = torch.zeros_like(self.steady_steps)
+
+  def reset(self, env_ids=None):
+    ids = slice(None) if env_ids is None else env_ids
+    self.steady_steps[ids] = 0
+    self.last_side[ids] = False
+    self.age[ids] = 0
+    self.last_step[ids] = 0.0
+    self.reference[ids] = 0.0
+    self.last_mask[ids] = False
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    *,
+    min_speed_m_s: float = 0.15,
+    max_yaw_rate_rad_s: float = 0.25,
+    settle_s: float = 0.5,
+    min_peak_m: float = 0.030,
+    low_peak_weight: float = 0.40,
+    peak_symmetry_weight: float = 0.12,
+    length_symmetry_weight: float = 0.16,
+    air_symmetry_weight: float = 0.06,
+  ) -> torch.Tensor:
+    swing = env.reward_manager.get_term_cfg("swing_clearance").func
+    swing.landing_terms(env)
+    term = self.term
+    target = term.body_velocity
+    speed = target.norm(dim=-1)
+    # Gate by commanded motion. A hand or reference change starts a fresh pair.
+    straight = (
+      (speed > min_speed_m_s)
+      & (term.command[:, 0] > 0.95 * speed)
+      & (term.target_yaw_rate.abs() < max_yaw_rate_rad_s)
+      & ~term.rc_active
+      & ~term.backward_mode
+      & (term.follow_force.norm(dim=-1) > 0)
+    )
+    changed = (
+      (term.mask != self.last_mask).any(-1)
+      | ((target - self.reference).norm(dim=-1) > 0.06)
+      | (self.steady_steps == 0)
+    )
+    self.reference.copy_(torch.where(changed[:, None], target, self.reference))
+    self.last_mask.copy_(term.mask)
+    self.steady_steps.copy_(
+      torch.where(straight, torch.where(changed, 1, self.steady_steps + 1), 0)
+    )
+    steady = self.steady_steps >= max(1, round(settle_s / self.dt))
+    # Use the sensor's physics-rate air time. Short contact chatter is still
+    # charged by clock_free_gait but cannot overwrite a paired landing.
+    landed = swing.first_contact & (swing.last_air_time >= 0.08) & steady[:, None]
+    single = landed.sum(-1) == 1
+    self.age += 1
+    self.last_side &= (steady & ~changed & (self.age <= round(1.0 / self.dt)))[:, None]
+    pair = single & (landed & self.last_side.flip(-1)).any(-1)
+    repeat = single & (landed & self.last_side).any(-1)
+
+    ankles = term.robot.data.body_link_pos_w[:, swing.feet.body_ids, :2]
+    direction = target / speed.clamp_min(1e-6)[:, None]
+    distance = ((ankles[:, 0] - ankles[:, 1]) * direction).sum(-1)
+    length = torch.where(landed[:, 0], distance, -distance)
+    peaks = swing.peaks_at_step
+    step = torch.stack(
+      ((peaks * landed).sum(-1), length, (swing.last_air_time * landed).sum(-1)), dim=-1
+    )
+    dh, dl, air_gap = (step - self.last_step).abs().unbind(-1)
+
+    # Capped Huber losses give a tolerance for natural sway and recovery.
+    def excess(delta, tolerance, scale):
+      x = ((delta - tolerance) / scale).clamp(0.0, 2.5)
+      return torch.where(x < 1.0, 0.5 * x.square(), x - 0.5)
+
+    low = (1.0 - peaks / min_peak_m).clamp(0, 1).square()
+    cost = low_peak_weight * (low * landed).sum(-1)
+    cost += pair * (
+      peak_symmetry_weight * excess(dh, 0.008, 0.020)
+      + length_symmetry_weight * excess(dl, 0.030, 0.080)
+      + air_symmetry_weight * excess(air_gap, 0.050, 0.120)
+    )
+    cost += repeat * length_symmetry_weight
+    # Simultaneous landings have no well-defined side. Break the chain.
+    self.last_side.copy_(
+      torch.where(landed.any(-1, keepdim=True), landed & single[:, None], self.last_side)
+    )
+    self.last_step.copy_(torch.where(single[:, None], step, self.last_step))
+    self.age.masked_fill_(single, 0)
+
+    # Keep event counts outside extras["log"], which mjlab clears on any reset.
+    # Sum by wrist condition on device, then divide once per training rollout.
+    left, right, upper_l, upper_r = term.mask.unbind(-1)
+    wrist_only = ~(upper_l | upper_r)
+    groups = torch.stack((left & ~right, right & ~left, left & right), dim=0)
+    counts = torch.stack(
+      (
+        pair,
+        dh * pair,
+        dl * pair,
+        air_gap * pair,
+        repeat,
+        ((peaks < 0.020) & landed).sum(-1),
+        landed[:, 0],
+        landed[:, 1],
+        *(peaks * landed).unbind(-1),
+      ),
+      dim=1,
+    )
+    env.extras["settle_steps"] = (groups & wrist_only).float() @ counts
+    # RewardManager multiplies by dt. Settle these costs once per event.
+    return cost / self.dt
+
+
+def step_metrics(rollout: torch.Tensor) -> dict[str, float]:
+  """Event-weighted wrist metrics. Omit undefined means when no step occurred."""
+  metrics = {}
+  for hand, row in zip(("left", "right", "both"), rollout.tolist(), strict=True):
+    pairs, dh, dl, air, repeats, low, nl, nr, hl, hr = row
+    key = f"Steps/{hand}_pull/"
+    metrics[key + "pairs"] = pairs
+    metrics[key + "touchdowns"] = nl + nr
+    metrics[key + "repeated_side"] = repeats
+    if pairs:
+      metrics[key + "peak_gap_mm"] = 1000 * dh / pairs
+      metrics[key + "length_gap_mm"] = 1000 * dl / pairs
+      metrics[key + "air_gap_ms"] = 1000 * air / pairs
+    if nl + nr:
+      metrics[key + "low_20mm_fraction"] = low / (nl + nr)
+    if nl:
+      metrics[key + "left_peak_mm"] = 1000 * hl / nl
+    if nr:
+      metrics[key + "right_peak_mm"] = 1000 * hr / nr
+  return metrics
 
 
 def clock_free_gait_terms(
@@ -635,8 +781,10 @@ def clock_free_gait_terms(
   *,
   peak_heights: torch.Tensor | None = None,
   min_peak_height_m: float = 0.035,
-  single_support_weight: float = 1.0,
-  air_time_weight: float = 1.5,
+  single_support_weight: float = 0.7,
+  air_time_weight: float = 1.0,
+  short_air_weight: float = 1.5,
+  long_air_weight: float = 1.5,
   double_stance_weight: float = 0.5,
   symmetry_weight: float = 0.8,
   stand_still_weight: float = 1.0,
@@ -650,8 +798,7 @@ def clock_free_gait_terms(
     - Rewards single-leg stance gated by forward/yaw progress.
     - Applies bidirectional dt-normalized touchdown air-time shaping: penalizes
       choppy micro-steps below ``air_time_min_s``, gates positive reward by actual
-      swing peak clearance (preventing <1.5 cm micro-taps from farming touchdowns),
-      and penalizes extreme lunging above ``over_air_start_s``.
+      swing peak clearance, and penalizes extreme lunging above ``over_air_start_s``.
     - Penalizes dragging both feet on the ground.
     - Rewards balanced left/right air-time and contact-time cadence.
   When inactive (standing below safe force threshold with no RC turn):
@@ -664,7 +811,7 @@ def clock_free_gait_terms(
   # 1. Single-leg stance during active stepping/turning.
   single_support = (num_contacts == 1).to(dtype) * progress
 
-  # 2. Lift-gated bidirectional touchdown air-time (0.16-0.32 s fluid stride window).
+  # 2. Lift-gated bidirectional touchdown air-time.
   air_span = max(air_time_max_s - air_time_min_s, 0.05)
   air_delta = (last_air_time - air_time_min_s).clamp(
     -air_time_min_s, air_span
@@ -677,9 +824,9 @@ def clock_free_gait_terms(
     dtype
   )
   air_time_step = (
-    (air_delta.clamp_min(0.0) * lift_gate).sum(dim=-1) * progress
-    + air_delta.clamp_max(0.0).sum(dim=-1)
-    - 1.5 * over_air.sum(dim=-1)
+    air_time_weight * (air_delta.clamp_min(0.0) * lift_gate).sum(dim=-1) * progress
+    + short_air_weight * air_delta.clamp_max(0.0).sum(dim=-1)
+    - long_air_weight * over_air.sum(dim=-1)
   ) / max(float(step_dt), 1e-4)
 
   # 3. Anti-dragging double-stance penalty while commanded to step.
@@ -692,7 +839,7 @@ def clock_free_gait_terms(
 
   moving_reward = (
     single_support_weight * single_support
-    + air_time_weight * air_time_step
+    + air_time_step
     - double_stance_weight * double_stance_drag
     + symmetry_weight * cadence_sym
   )
@@ -710,23 +857,15 @@ class ClockFreeGaitReward:
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     del cfg
     self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
-    self.feet = GaitFeet(env)
-    self.peak_heights = torch.zeros(
-      env.num_envs, 2, device=env.device, dtype=torch.float32
-    )
-
-  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
-    if env_ids is None:
-      self.peak_heights.zero_()
-    else:
-      self.peak_heights[env_ids] = 0.0
 
   def __call__(
     self,
     env: ManagerBasedRlEnv,
     *,
-    single_support_weight: float = 1.0,
-    air_time_weight: float = 1.5,
+    single_support_weight: float = 0.7,
+    air_time_weight: float = 1.0,
+    short_air_weight: float = 1.5,
+    long_air_weight: float = 1.5,
     double_stance_weight: float = 0.5,
     symmetry_weight: float = 0.8,
     stand_still_weight: float = 1.0,
@@ -739,21 +878,11 @@ class ClockFreeGaitReward:
     translating = target_speed > command_threshold_m_s
     active = self.term.effective_stepping_speed() > command_threshold_m_s
 
-    clearance, sole_speed, _, contact, _ = self.feet.sample()
-    just_reset = env.episode_length_buf <= 1
-    if just_reset.any():
-      self.peak_heights[just_reset] = 0.0
-    height = clearance.clamp_min(0.0)
-    peaks_at_step = torch.where(
-      ~contact, torch.maximum(self.peak_heights, height), self.peak_heights
-    )
-    sensor = self.feet.sensor
-    first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
-    last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
-    last_contact_time = sensor.data.last_contact_time[:, self.feet.sensor_ids]
-    self.peak_heights = torch.where(
-      first_contact, torch.zeros_like(peaks_at_step), peaks_at_step
-    )
+    swing = env.reward_manager.get_term_cfg("swing_clearance").func
+    swing.landing_terms(env)
+    _, sole_speed, _, contact, _ = swing._sample
+    sensor = swing.feet.sensor
+    last_contact_time = sensor.data.last_contact_time[:, swing.feet.sensor_ids]
 
     root_vel = self.term.robot.data.root_link_lin_vel_w[:, :2]
     direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
@@ -770,16 +899,18 @@ class ClockFreeGaitReward:
     total, cadence_sym, double_support = clock_free_gait_terms(
       contact=contact,
       sole_speed=sole_speed,
-      first_contact=first_contact,
-      last_air_time=last_air_time,
+      first_contact=swing.first_contact,
+      last_air_time=swing.last_air_time,
       last_contact_time=last_contact_time,
       active=active,
       progress=progress,
       step_dt=env.step_dt,
-      peak_heights=peaks_at_step,
+      peak_heights=swing.peaks_at_step,
       min_peak_height_m=min_peak_height_m,
       single_support_weight=single_support_weight,
       air_time_weight=air_time_weight,
+      short_air_weight=short_air_weight,
+      long_air_weight=long_air_weight,
       double_stance_weight=double_stance_weight,
       symmetry_weight=symmetry_weight,
       stand_still_weight=stand_still_weight,

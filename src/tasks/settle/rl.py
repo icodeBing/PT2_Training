@@ -7,14 +7,14 @@ import os
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import torch
-import torch.nn as nn
-import torch.optim as optim
+from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from torch import nn, optim
 from torch.distributions import Normal
 
-from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, Discriminator, EmpiricalNormalization
 from rsl_rl.runners.on_policy_runner import (
@@ -25,12 +25,11 @@ from rsl_rl.runners.on_policy_runner import (
 )
 from rsl_rl.storage import ReplayBuffer
 from rsl_rl.utils import AMPLoader, Normalizer, resolve_nn_activation, store_code_state
-
-from pathlib import Path
-
 from src import SRC_PATH
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import PT2_ANCHOR_NAME
+from src.tasks.settle.amp import SettleAMPLoader
 from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES
+from src.tasks.settle.gait import step_metrics
 from src.tasks.settle.symmetry import SettleMirrorHelper
 
 # Walk-only lower-body AMP motion library (excludes 0.8-1.23 m/s running clips
@@ -560,7 +559,8 @@ class SettleRunner(OnPolicyRunner):
     )
     if self.use_amp:
       robot_entity = self.env.unwrapped.scene["robot"]
-      amp_data = AMPLoader(
+      amp_data = SettleAMPLoader(
+        mirror_probability=train_cfg.get("amp_expert_mirror_probability", 0.5),
         motion_file=amp_motion_files,
         body_names=tuple(train_cfg["amp_body_names"]),
         anchor_name=train_cfg["amp_anchor_name"],
@@ -669,6 +669,7 @@ class SettleRunner(OnPolicyRunner):
     start_iter = self.current_learning_iteration
     tot_iter = start_iter + num_learning_iterations
     for it in range(start_iter, tot_iter):
+      step_counts = []
       start = time.time()
       with torch.inference_mode():
         for _ in range(self.num_steps_per_env):
@@ -684,7 +685,7 @@ class SettleRunner(OnPolicyRunner):
           rewards = rewards.to(self.device)
           dones = dones.to(self.device)
 
-          # Blend task reward with lower-body AMP style reward (75% task / 25% style).
+          # Blend task and lower-body style rewards using amp_task_reward_lerp.
           # Only record non-terminal transitions so episode resets do not create jumps.
           valid = dones == 0
           rewards = self.alg.discriminator.predict_amp_reward(
@@ -697,6 +698,8 @@ class SettleRunner(OnPolicyRunner):
           self.alg.process_env_step(rewards, dones, infos)
 
           if self.log_dir is not None:
+            if "settle_steps" in infos:
+              step_counts.append(infos["settle_steps"])
             if "episode" in infos:
               ep_infos.append(infos["episode"])
             elif "log" in infos:
@@ -720,6 +723,9 @@ class SettleRunner(OnPolicyRunner):
       self.current_learning_iteration = it
       if self.log_dir is not None and not self.disable_logs:
         self.log(locals())
+        if step_counts:
+          for key, value in step_metrics(torch.stack(step_counts).sum(0)).items():
+            self.writer.add_scalar(key, value, it)
         if it % self.save_interval == 0:
           self.save(os.path.join(self.log_dir, f"model_{it}.pt"))
       ep_infos.clear()
@@ -806,7 +812,7 @@ class SettleRunner(OnPolicyRunner):
 
     def _infer(x):
       if hasattr(x, "keys"):
-        actor_key = "actor" if "actor" in x.keys() else "policy"
+        actor_key = "actor" if "actor" in x else "policy"
         obs = self.obs_normalizer(x[actor_key])
         if self.stage == "teacher":
           critic_obs = self.privileged_obs_normalizer(x["critic"])
@@ -849,6 +855,7 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   amp_anchor_name: str = PT2_ANCHOR_NAME
   amp_reward_coef: float = 1.0
   amp_task_reward_lerp: float = 0.55
+  amp_expert_mirror_probability: float = 0.5
   amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
   amp_replay_buffer_size: int = 100_000
   mirror_loss_coef: float = 1.0
