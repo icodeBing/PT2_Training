@@ -32,7 +32,7 @@ PT2_STD_WALKING = {
   r".*knee.*": 0.45,
   r".*ankle_pitch.*": 0.20,
   r".*ankle_roll.*": 0.10,
-  r".*waist_yaw.*": 0.15,
+  r".*waist_yaw.*": 0.35,
 }
 
 
@@ -651,13 +651,16 @@ class StepQuality:
     env: ManagerBasedRlEnv,
     *,
     min_speed_m_s: float = 0.15,
-    max_yaw_rate_rad_s: float = 0.25,
-    settle_s: float = 0.5,
+    max_yaw_rate_rad_s: float = 0.50,
+    min_alignment_cos: float = 0.90,
+    settle_s: float = 0.3,
     min_peak_m: float = 0.030,
     low_peak_weight: float = 0.40,
     peak_symmetry_weight: float = 0.12,
     length_symmetry_weight: float = 0.16,
     air_symmetry_weight: float = 0.06,
+    max_step_length_m: float = 0.30,
+    long_step_weight: float = 0.25,
   ) -> torch.Tensor:
     swing = env.reward_manager.get_term_cfg("swing_clearance").func
     swing.landing_terms(env)
@@ -667,7 +670,7 @@ class StepQuality:
     # Gate by commanded motion. A hand or reference change starts a fresh pair.
     straight = (
       (speed > min_speed_m_s)
-      & (term.command[:, 0] > 0.95 * speed)
+      & (term.command[:, 0] > min_alignment_cos * speed)
       & (term.target_yaw_rate.abs() < max_yaw_rate_rad_s)
       & ~term.rc_active
       & ~term.backward_mode
@@ -710,6 +713,7 @@ class StepQuality:
 
     low = (1.0 - peaks / min_peak_m).clamp(0, 1).square()
     cost = low_peak_weight * (low * landed).sum(-1)
+    cost += single * long_step_weight * excess(length, max_step_length_m, 0.080)
     cost += pair * (
       peak_symmetry_weight * excess(dh, 0.008, 0.020)
       + length_symmetry_weight * excess(dl, 0.030, 0.080)

@@ -11,8 +11,14 @@ import torch
 
 from src.assets.robots.pt2.pt2_constants import PT2_JOINT_NAMES
 from src.tasks.settle.amp import SettleAMPLoader, mirror_amp_frames
+from src.tasks.settle.command import SettleCommandCfg, follow_pull_yaw_rate
 from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES, pt2_settle_env_cfg
-from src.tasks.settle.gait import StepQuality, clock_free_gait_terms, step_metrics
+from src.tasks.settle.gait import (
+  PT2_STD_WALKING,
+  StepQuality,
+  clock_free_gait_terms,
+  step_metrics,
+)
 from src.tasks.settle.mdp import arm_joint_vel_l2, base_orientation_l2
 
 
@@ -117,11 +123,41 @@ class TestStepQuality(unittest.TestCase):
     self.term.rc_active.zero_()
     self.term.follow_force.fill_(1)
     self.settle()
-    self.assertTrue((self.tick(0, length=0.35) == 0).all())
-    self.term.target_yaw_rate[0] = 0.5
+    self.assertTrue((self.tick(0, length=0.25) == 0).all())
+    self.term.target_yaw_rate[0] = 0.60
     self.term.backward_mode[1] = True
     self.term.command[2, 0] = 0.0
     self.assertTrue((self.tick(1, height=0.01) == 0).all())
+
+  def test_long_single_stride_and_single_arm_yaw_gate(self):
+    self.settle()
+    # Mild eccentric single-arm yaw rate (0.35 rad/s) stays inside the gate.
+    self.term.target_yaw_rate.fill_(0.35)
+    self.assertTrue((self.tick(0, length=0.28) == 0).all())
+    # Oversized forward lunge (>0.30 m) is penalized even on a single landing.
+    cost = self.tick(1, length=0.42)
+    self.assertTrue((cost > 0.25).all())
+
+  def test_follow_pull_yaw_deadband_and_cfg_weights(self):
+    cfg = SettleCommandCfg()
+    angles = torch.tensor(
+      [math.radians(a) for a in (-45.0, -12.0, -5.0, 0.0, 10.0, 12.0, 42.0)]
+    )
+    wz = follow_pull_yaw_rate(
+      angles,
+      gain=cfg.heading_turn_gain,
+      deadband_rad=math.radians(cfg.heading_turn_deadband_deg),
+      max_rate=cfg.max_turn_yaw_rate,
+    )
+    torch.testing.assert_close(wz[1:6], torch.zeros(5))
+    self.assertLess(wz[0].item(), -0.4)
+    self.assertAlmostEqual(
+      wz[6].item(), cfg.heading_turn_gain * math.radians(30.0), places=5
+    )
+    env_cfg = pt2_settle_env_cfg()
+    self.assertAlmostEqual(env_cfg.rewards["swing_clearance"].weight, 5.5)
+    self.assertAlmostEqual(env_cfg.rewards["step_quality"].weight, -8.0)
+    self.assertAlmostEqual(PT2_STD_WALKING[r".*waist_yaw.*"], 0.35)
 
   def test_short_and_long_costs_survive_zero_air_bonus(self):
     air = torch.tensor([[0.06, 0.0], [0.24, 0.0], [0.44, 0.0]])

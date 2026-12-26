@@ -67,6 +67,17 @@ def excess_force(force_xy: torch.Tensor, safe: torch.Tensor) -> torch.Tensor:
   return force_xy * ((magnitude - safe).clamp_min(0.0) / magnitude.clamp_min(1e-6))
 
 
+def follow_pull_yaw_rate(
+  delta_theta: torch.Tensor,
+  gain: float,
+  deadband_rad: float,
+  max_rate: float,
+) -> torch.Tensor:
+  """Auto-align yaw rate with a soft angle deadband to prevent single-arm yaw limit cycles."""
+  excess = torch.sign(delta_theta) * (delta_theta.abs() - deadband_rad).clamp_min(0.0)
+  return (gain * excess).clamp(-max_rate, max_rate)
+
+
 @dataclass(kw_only=True)
 class SettleCommandCfg(CommandTermCfg):
   """Force-compliant threshold-following command tuned for PT2 (~21.2 kg, 0.417 m)."""
@@ -108,7 +119,8 @@ class SettleCommandCfg(CommandTermCfg):
   rc_yaw_rate_range: tuple[float, float] = (0.25, 0.80)
   rc_turn_in_place_probability: float = 0.20
   rc_steer_while_pull_probability: float = 0.15
-  heading_turn_gain: float = 1.2
+  heading_turn_gain: float = 0.8
+  heading_turn_deadband_deg: float = 12.0
   max_turn_yaw_rate: float = 0.80
   backward_enter_deg: float = 125.0
   backward_exit_deg: float = 105.0
@@ -547,8 +559,11 @@ class SettleCommand(CommandTerm):
         & ((delta_theta.abs() > enter_rad) | (prev_back & (delta_theta.abs() > exit_rad)))
       )
       turn_align = translating & (~rc_active) & (~back_mode)
-      auto_wz = (cfg.heading_turn_gain * delta_theta).clamp(
-        -cfg.max_turn_yaw_rate, cfg.max_turn_yaw_rate
+      auto_wz = follow_pull_yaw_rate(
+        delta_theta,
+        gain=cfg.heading_turn_gain,
+        deadband_rad=math.radians(cfg.heading_turn_deadband_deg),
+        max_rate=cfg.max_turn_yaw_rate,
       )
       target_wz = torch.where(
         rc_active, rc_w, torch.where(turn_align, auto_wz, torch.zeros_like(rc_w))

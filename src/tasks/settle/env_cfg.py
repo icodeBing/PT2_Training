@@ -256,7 +256,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "swing_clearance": RewardTermCfg(
       func=SwingClearanceReward,
-      weight=3.0,
+      weight=5.5,
       params={
         "target_height_m": 0.045,
         "max_height_m": 0.075,
@@ -265,17 +265,20 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     ),
     "step_quality": RewardTermCfg(
       func=StepQuality,
-      weight=-1.0,
+      weight=-8.0,
       params={
         "min_speed_m_s": 0.15,
-        # Allow mild heading corrections induced by an eccentric wrist pull.
-        "max_yaw_rate_rad_s": 0.25,
-        "settle_s": 0.5,
+        # Keep single-arm yaw perturbations inside the step-quality gate.
+        "max_yaw_rate_rad_s": 0.50,
+        "min_alignment_cos": 0.90,
+        "settle_s": 0.3,
         "min_peak_m": 0.030,
         "low_peak_weight": 0.40,
         "peak_symmetry_weight": 0.12,
         "length_symmetry_weight": 0.16,
         "air_symmetry_weight": 0.06,
+        "max_step_length_m": 0.30,
+        "long_step_weight": 0.25,
       },
     ),
     "touchdown_rebound": RewardTermCfg(func=touchdown_rebound, weight=-3.0),
