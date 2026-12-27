@@ -101,6 +101,18 @@ def train_stage(
   rl_cfg.seed = cfg.seed
   rl_cfg.max_iterations = getattr(args, f"{stage}_iters")
   rl_cfg.save_interval = args.save_interval
+  rl_cfg.adapt_encoder_type = args.adapt_encoder
+  rl_cfg.use_phys_head = not args.no_phys_head
+  rl_cfg.adapt_lr = args.adapt_lr
+  rl_cfg.adapt_min_lr = args.adapt_min_lr
+  rl_cfg.adapt_action_distill_coef = args.adapt_action_distill_coef
+  rl_cfg.adapt_phys_aux_coef = 0.0 if args.no_phys_head else args.adapt_phys_aux_coef
+  rl_cfg.adapt_mirror_coef = args.adapt_mirror_coef
+  rl_cfg.finetune_encoder_mode = args.finetune_encoder_mode
+  rl_cfg.finetune_phys_aux_coef = (
+    0.0 if args.no_phys_head else args.finetune_phys_aux_coef
+  )
+  rl_cfg.finetune_phys_lr = args.finetune_phys_lr
   if args.learning_rate is not None:
     rl_cfg.algorithm.learning_rate = args.learning_rate
   if args.desired_kl is not None:
@@ -180,12 +192,14 @@ def train_stage(
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--stage", choices=("all", *STAGES), default="all")
+  parser.add_argument("--stage", choices=("all", "student", *STAGES), default="all")
   parser.add_argument(
     "--run-dir", type=Path, help="Reuse a run directory to continue training."
   )
   parser.add_argument(
-    "--checkpoint", type=Path, help="Previous stage checkpoint for adapt or finetune."
+    "--checkpoint",
+    type=Path,
+    help="Previous stage checkpoint for student (adapt->finetune), adapt, or finetune.",
   )
   parser.add_argument(
     "--warm-start",
@@ -198,6 +212,65 @@ def main() -> None:
     type=float,
     default=0.35,
     help="Teacher-only minimum exploration action std applied after --warm-start (default: 0.35).",
+  )
+  parser.add_argument(
+    "--adapt-encoder",
+    choices=("tcn", "mlp"),
+    default="tcn",
+    help="Student proprioception encoder architecture (default: tcn).",
+  )
+  parser.add_argument(
+    "--no-phys-head",
+    action="store_true",
+    help="Disable explicit physics auxiliary head (for B2 implicit-only baseline).",
+  )
+  parser.add_argument(
+    "--adapt-lr",
+    type=float,
+    default=3e-4,
+    help="Initial adapt encoder learning rate (cosine annealed to --adapt-min-lr).",
+  )
+  parser.add_argument(
+    "--adapt-min-lr",
+    type=float,
+    default=3e-5,
+    help="Minimum adapt encoder learning rate at end of cosine schedule.",
+  )
+  parser.add_argument(
+    "--adapt-action-distill-coef",
+    type=float,
+    default=2.0,
+    help="Weight of action-space distillation MSE(a_student, a_teacher) in adapt.",
+  )
+  parser.add_argument(
+    "--adapt-phys-aux-coef",
+    type=float,
+    default=1.0,
+    help="Weight of explicit physics auxiliary loss ([Fx,Fy,Fz,vx,vy,over_safe,mask]) in adapt.",
+  )
+  parser.add_argument(
+    "--adapt-mirror-coef",
+    type=float,
+    default=1.0,
+    help="Weight of left-right action mirror consistency loss in adapt.",
+  )
+  parser.add_argument(
+    "--finetune-encoder-mode",
+    choices=("detach", "freeze", "joint"),
+    default="detach",
+    help="Finetune gradient isolation mode: detach (shield RL grad + phys aux), freeze, or joint.",
+  )
+  parser.add_argument(
+    "--finetune-phys-aux-coef",
+    type=float,
+    default=0.5,
+    help="Auxiliary physics loss weight during finetune (used in detach/joint modes).",
+  )
+  parser.add_argument(
+    "--finetune-phys-lr",
+    type=float,
+    default=1e-4,
+    help="Separate encoder physics-refinement lr during detach-mode finetune.",
   )
   parser.add_argument("--learning-rate", type=float, help="Initial PPO learning rate.")
   parser.add_argument("--desired-kl", type=float, help="KL target for adaptive PPO.")
@@ -222,13 +295,13 @@ def main() -> None:
   ):
     if getattr(args, name) <= 0:
       parser.error(f"--{name.replace('_', '-')} must be positive")
-  if args.warm_start and (args.checkpoint or args.stage == "adapt"):
-    parser.error("--warm-start cannot be combined with --checkpoint or --stage adapt")
+  if args.warm_start and (args.checkpoint or args.stage in ("adapt", "student")):
+    parser.error("--warm-start cannot be combined with --checkpoint, --stage adapt, or --stage student")
   for value in (args.learning_rate, args.desired_kl):
     if value is not None and not 0 < value < float("inf"):
       parser.error("--learning-rate and --desired-kl must be finite and positive")
   if args.checkpoint and args.stage in ("all", "teacher"):
-    parser.error("--checkpoint is only used when starting adapt or finetune separately")
+    parser.error("--checkpoint is only used with student, adapt, or finetune")
   if args.device.startswith("cuda") and not torch.cuda.is_available():
     parser.error("CUDA is unavailable in this environment")
   os.environ.setdefault("MUJOCO_GL", "egl")
@@ -239,7 +312,12 @@ def main() -> None:
   run_dir = run_dir.resolve()
   if args.tensorboard:
     launch_tensorboard(run_dir, args.tensorboard_port, args.tensorboard_host)
-  stages = STAGES if args.stage == "all" else (cast(Stage, args.stage),)
+  if args.stage == "all":
+    stages: tuple[Stage, ...] = STAGES
+  elif args.stage == "student":
+    stages = ("adapt", "finetune")
+  else:
+    stages = (cast(Stage, args.stage),)
   previous = args.checkpoint
   if previous is None and stages[0] != "teacher":
     previous = run_dir / STAGES[STAGES.index(stages[0]) - 1] / "checkpoint_final.pt"

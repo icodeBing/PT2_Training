@@ -16,10 +16,16 @@ from src.tasks.settle.gait import (
 )
 from src.tasks.settle.mdp import arm_nullspace_regularization, unloaded_arm_posture
 from src.tasks.settle.rl import (
+  DEFAULT_ACTOR_TERM_DIMS,
+  PHYS_AUX_DIM,
   PT2_SETTLE_MOTION_DIR,
   SettleActorCritic,
   SettleExport,
   SettlePPO,
+  SettleRunner,
+  TemporalAdaptEncoder,
+  _detect_checkpoint_adapt_spec,
+  compute_phys_aux_loss,
   pt2_settle_ppo_cfg,
 )
 from src.tasks.settle.symmetry import _mirror_privileged_command
@@ -382,6 +388,332 @@ class TestPt2Settle(unittest.TestCase):
     ):
       self.assertIn(required, names)
       self.assertTrue((motion_dir / required).resolve().is_file())
+
+  def test_temporal_adapt_encoder_layout_and_onnx_export(self):
+    import tempfile
+    from pathlib import Path
+
+    torch.manual_seed(19)
+    obs_dim = sum(DEFAULT_ACTOR_TERM_DIMS) * 10  # 720
+    critic_dim = 60
+    act_dim = 21
+    policy = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="adapt",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="tcn",
+      adapt_term_dims=DEFAULT_ACTOR_TERM_DIMS,
+      adapt_history_length=10,
+      use_phys_head=True,
+    )
+    self.assertIsInstance(policy.adapt_encoder, TemporalAdaptEncoder)
+    self.assertEqual(policy.adapt_encoder_type, "tcn")
+    x1 = torch.randn(1, obs_dim)
+    x4 = torch.randn(4, obs_dim)
+    z4 = policy.student_latent(x4)
+    self.assertEqual(tuple(z4.shape), (4, SettleActorCritic.latent_dim))
+    phys = policy.predict_physics(x4)
+    self.assertEqual(tuple(phys.shape), (4, PHYS_AUX_DIM))
+
+    exporter = SettleExport(policy, torch.nn.Identity(), torch.nn.Identity())
+    exporter.eval()
+    torch.testing.assert_close(exporter(x1), policy.act_inference(x1))
+    torch.testing.assert_close(exporter(x4), policy.act_inference(x4))
+
+    try:
+      import onnx
+      import onnxruntime as ort
+    except ImportError:
+      return
+    with tempfile.TemporaryDirectory() as tmp:
+      onnx_file = Path(tmp) / "tcn_student.onnx"
+      torch.onnx.export(
+        exporter,
+        x1,
+        str(onnx_file),
+        export_params=True,
+        opset_version=18,
+        input_names=["obs"],
+        output_names=["actions"],
+        dynamic_axes={"obs": {0: "batch"}, "actions": {0: "batch"}},
+        dynamo=False,
+      )
+      onnx.checker.check_model(onnx.load(str(onnx_file)))
+      sess = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
+      ort_out = sess.run(None, {"obs": x4.numpy()})[0]
+      with torch.no_grad():
+        pt_out = exporter(x4).numpy()
+      self.assertLess(float((pt_out - ort_out).__abs__().max()), 1e-4)
+
+  def test_compute_phys_aux_loss_exact_metrics(self):
+    target = torch.tensor(
+      [
+        [0.5, -0.25, 0.0, 0.4, -0.2, 1.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+      ]
+    )
+    pred = target.clone()
+    pred[:, 5:] = torch.where(target[:, 5:] > 0.5, 6.0, -6.0)
+    pred[:, 0] += 0.1  # 2.0 N exact offset on Fx
+    loss, m = compute_phys_aux_loss(pred, target)
+    self.assertGreater(loss.item(), 0.0)
+    self.assertAlmostEqual(m["force_x_rmse_N"], 2.0, places=4)
+    self.assertAlmostEqual(m["force_y_rmse_N"], 0.0, places=5)
+    self.assertAlmostEqual(m["vel_xy_rmse_m_s"], 0.0, places=5)
+    self.assertAlmostEqual(m["over_safe_f1"], 1.0, places=5)
+    self.assertAlmostEqual(m["mask_acc"], 1.0, places=5)
+
+  def test_adapt_action_distill_phys_aux_and_mirror_keep_actor_frozen(self):
+    torch.manual_seed(23)
+    n, obs_dim, critic_dim, act_dim = 8, sum(DEFAULT_ACTOR_TERM_DIMS) * 10, 40, 6
+    obs = torch.randn(n, obs_dim)
+    critic_obs = torch.randn(n, critic_dim)
+    phys_gt = torch.zeros(n, PHYS_AUX_DIM)
+    phys_gt[:, :5] = torch.randn(n, 5) * 0.2
+    phys_gt[:, 5:] = (torch.rand(n, 5) > 0.5).float()
+
+    policy = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="adapt",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="tcn",
+      adapt_term_dims=DEFAULT_ACTOR_TERM_DIMS,
+      adapt_history_length=10,
+      use_phys_head=True,
+    )
+    baseline = {k: v.clone() for k, v in policy.state_dict().items()}
+    dummy_mirror = types.SimpleNamespace(
+      mirror_obs=lambda o, c: (-o, -c),
+      mirror_actions=lambda a: -a,
+    )
+    alg = SettlePPO(
+      policy,
+      mirror_helper=dummy_mirror,
+      adapt_lr=3e-4,
+      adapt_min_lr=3e-5,
+      adapt_total_iters=10,
+      adapt_action_distill_coef=2.0,
+      adapt_phys_aux_coef=1.0,
+      adapt_mirror_coef=1.0,
+      num_learning_epochs=2,
+      num_mini_batches=2,
+      device="cpu",
+    )
+    alg.init_storage("rl", n, 2, [obs_dim], [critic_dim], [act_dim])
+    for _ in range(2):
+      with torch.inference_mode():
+        alg.act(obs, critic_obs)
+        alg.record_phys_targets(phys_gt)
+        alg.process_env_step(torch.zeros(n), torch.zeros(n), {})
+    stats = alg.update()
+    for key in ("latent_mse", "action_distill", "phys_aux", "adapt_mirror"):
+      self.assertIn(key, stats)
+      self.assertGreaterEqual(stats[key], 0.0)
+    self.assertIn("force_xy_rmse_N", alg.last_phys_metrics)
+    self.assertIn("over_safe_f1", alg.last_phys_metrics)
+    self.assertIn("mask_acc", alg.last_phys_metrics)
+
+    changed = {
+      k for k, v in policy.state_dict().items() if not torch.equal(baseline[k], v)
+    }
+    self.assertTrue(any(k.startswith("adapt_encoder.") for k in changed))
+    self.assertTrue(any(k.startswith("phys_head.") for k in changed))
+    self.assertTrue(
+      all(k.startswith(("adapt_encoder.", "phys_head.")) for k in changed)
+    )
+
+  def test_finetune_gradient_isolation_modes(self):
+    n, obs_dim, critic_dim, act_dim = 8, 24, 32, 6
+
+    def run_mode(mode: str, phys_coef: float) -> set[str]:
+      torch.manual_seed(31)
+      obs = torch.randn(n, obs_dim)
+      critic_obs = torch.randn(n, critic_dim)
+      phys_gt = torch.zeros(n, PHYS_AUX_DIM)
+      phys_gt[:, :5] = torch.randn(n, 5) * 0.2
+      phys_gt[:, 5:] = (torch.rand(n, 5) > 0.5).float()
+
+      policy = SettleActorCritic(
+        obs_dim,
+        critic_dim,
+        act_dim,
+        stage="finetune",
+        actor_hidden_dims=(32,),
+        critic_hidden_dims=(32,),
+        adapt_encoder_type="mlp",
+        use_phys_head=True,
+      )
+      baseline = {k: v.clone() for k, v in policy.state_dict().items()}
+      alg = SettlePPO(
+        policy,
+        finetune_encoder_mode=mode,
+        finetune_phys_aux_coef=phys_coef,
+        num_learning_epochs=1,
+        num_mini_batches=2,
+        device="cpu",
+      )
+      alg.init_storage("rl", n, 2, [obs_dim], [critic_dim], [act_dim])
+      for _ in range(2):
+        with torch.inference_mode():
+          alg.act(obs, critic_obs)
+          alg.record_phys_targets(phys_gt)
+          alg.process_env_step(torch.randn(n), torch.zeros(n), {})
+      alg.compute_returns(critic_obs)
+      alg.update()
+      self.assertIn("force_xy_rmse_N", alg.last_phys_metrics)
+      return {
+        k for k, v in policy.state_dict().items() if not torch.equal(baseline[k], v)
+      }
+
+    # 1. freeze: actor updates, encoder & phys_head strictly untouched.
+    changed_freeze = run_mode("freeze", 0.5)
+    self.assertTrue(any(k.startswith("actor.") for k in changed_freeze))
+    self.assertFalse(
+      any(k.startswith(("adapt_encoder.", "phys_head.")) for k in changed_freeze)
+    )
+
+    # 2. detach with phys_coef=0: proves ZERO RL gradient leaks to adapt_encoder.
+    changed_detach_nophys = run_mode("detach", 0.0)
+    self.assertTrue(any(k.startswith("actor.") for k in changed_detach_nophys))
+    self.assertFalse(
+      any(
+        k.startswith(("adapt_encoder.", "phys_head."))
+        for k in changed_detach_nophys
+      )
+    )
+
+    # 3. detach with phys_coef=0.5: actor updates via RL, encoder+phys_head via phys aux.
+    changed_detach_phys = run_mode("detach", 0.5)
+    self.assertTrue(any(k.startswith("actor.") for k in changed_detach_phys))
+    self.assertTrue(any(k.startswith("adapt_encoder.") for k in changed_detach_phys))
+    self.assertTrue(any(k.startswith("phys_head.") for k in changed_detach_phys))
+
+    # 4. joint with phys_coef=0: unshielded RL gradients flow into adapt_encoder.
+    changed_joint = run_mode("joint", 0.0)
+    self.assertTrue(any(k.startswith("actor.") for k in changed_joint))
+    self.assertTrue(any(k.startswith("adapt_encoder.") for k in changed_joint))
+    self.assertFalse(any(k.startswith("phys_head.") for k in changed_joint))
+
+  def test_legacy_mlp_checkpoint_spec_and_stage_transfer(self):
+    obs_dim = sum(DEFAULT_ACTOR_TERM_DIMS) * 10
+    critic_dim = 40
+    act_dim = 6
+    legacy_teacher = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="teacher",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="mlp",
+      use_phys_head=False,
+    )
+    legacy_sd = legacy_teacher.state_dict()
+    enc_type, term_dims, hist_len, hidden_dims, has_phys = (
+      _detect_checkpoint_adapt_spec(legacy_sd, {"settle_stage": "teacher"}, obs_dim, None)
+    )
+    self.assertEqual(enc_type, "mlp")
+    self.assertIsNone(term_dims)
+    self.assertEqual(hist_len, 1)
+    self.assertEqual(hidden_dims, (256, 128))
+    self.assertFalse(has_phys)
+
+    tcn_student = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="adapt",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="tcn",
+      adapt_term_dims=DEFAULT_ACTOR_TERM_DIMS,
+      adapt_history_length=10,
+      use_phys_head=True,
+    )
+    tcn_sd = tcn_student.state_dict()
+    enc_type2, term_dims2, hist_len2, _, has_phys2 = _detect_checkpoint_adapt_spec(
+      tcn_sd,
+      {
+        "settle_stage": "adapt",
+        "adapt_term_dims": list(DEFAULT_ACTOR_TERM_DIMS),
+        "adapt_history_length": 10,
+      },
+      obs_dim,
+      None,
+    )
+    self.assertEqual(enc_type2, "tcn")
+    self.assertEqual(term_dims2, DEFAULT_ACTOR_TERM_DIMS)
+    self.assertEqual(hist_len2, 10)
+    self.assertTrue(has_phys2)
+
+    # Verify SettleRunner._load_policy_weights transfers legacy MLP teacher -> TCN adapt
+    # cleanly while preserving exact teacher actor/critic/teacher_encoder weights, AND
+    # auto-rebuilds legacy MLP layout during stage_transfer=False playback loading.
+    adapt_alg = SettlePPO(tcn_student, device="cpu")
+    fake_adapt_runner = types.SimpleNamespace(
+      stage="adapt",
+      alg=adapt_alg,
+      _actor_layout=(DEFAULT_ACTOR_TERM_DIMS, 10),
+    )
+    SettleRunner._load_policy_weights(
+      fake_adapt_runner, legacy_sd, {"settle_stage": "teacher"}, stage_transfer=True
+    )
+    self.assertIsInstance(tcn_student.adapt_encoder, TemporalAdaptEncoder)
+    self.assertIsNotNone(tcn_student.phys_head)
+    torch.testing.assert_close(
+      tcn_student.actor[0].weight, legacy_teacher.actor[0].weight
+    )
+    torch.testing.assert_close(
+      tcn_student.teacher_encoder[0][0].weight,
+      legacy_teacher.teacher_encoder[0][0].weight,
+    )
+
+    # Playback / resume of legacy MLP adapt checkpoint into default TCN runner:
+    legacy_adapt = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="adapt",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="mlp",
+      use_phys_head=False,
+    )
+    play_policy = SettleActorCritic(
+      obs_dim,
+      critic_dim,
+      act_dim,
+      stage="adapt",
+      actor_hidden_dims=(32,),
+      critic_hidden_dims=(32,),
+      adapt_encoder_type="tcn",
+      adapt_term_dims=DEFAULT_ACTOR_TERM_DIMS,
+      adapt_history_length=10,
+      use_phys_head=True,
+    )
+    fake_play_runner = types.SimpleNamespace(
+      stage="adapt",
+      alg=SettlePPO(play_policy, device="cpu"),
+      _actor_layout=(DEFAULT_ACTOR_TERM_DIMS, 10),
+    )
+    SettleRunner._load_policy_weights(
+      fake_play_runner,
+      legacy_adapt.state_dict(),
+      {"settle_stage": "adapt"},
+      stage_transfer=False,
+    )
+    self.assertEqual(play_policy.adapt_encoder_type, "mlp")
+    self.assertIsNone(play_policy.phys_head)
+    torch.testing.assert_close(
+      play_policy.adapt_encoder[0][0].weight,
+      legacy_adapt.adapt_encoder[0][0].weight,
+    )
 
 
 if __name__ == "__main__":

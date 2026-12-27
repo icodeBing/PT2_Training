@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import time
 from collections import deque
@@ -10,8 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import torch
 from mjlab.rl import RslRlModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 from torch import nn, optim
 from torch.distributions import Normal
 
@@ -39,12 +42,25 @@ PT2_SETTLE_MOTION_DIR = str(
 )
 
 Stage = Literal["teacher", "adapt", "finetune"]
+AdaptEncoderType = Literal["tcn", "mlp"]
+FinetuneEncoderMode = Literal["detach", "freeze", "joint"]
 STAGES: tuple[Stage, ...] = ("teacher", "adapt", "finetune")
 TASKS: dict[Stage, str] = {
   "teacher": "PT2_settle_teacher",
   "adapt": "PT2_settle_adapt",
   "finetune": "PT2_settle_finetune",
 }
+
+# Explicit physics auxiliary supervision layout (10 dims):
+#   [0:3] net body-frame external force [Fx, Fy, Fz] / PHYS_FORCE_SCALE (20 N)
+#   [3:5] body-frame root linear velocity [vx, vy] / PHYS_VEL_SCALE (0.5 m/s)
+#   [5]   over-safe binary state (follow_force norm > 0)
+#   [6:10] active contact point mask [left_wrist, right_wrist, left_upper_arm, right_upper_arm]
+PHYS_AUX_DIM = 10
+PHYS_FORCE_SCALE = 20.0
+PHYS_VEL_SCALE = 0.5
+PHYS_MASK_FORCE_THRESHOLD_N = 0.5
+DEFAULT_ACTOR_TERM_DIMS: tuple[int, ...] = (3, 3, 3, 21, 21, 21)
 
 
 def _build_mlp(
@@ -64,8 +80,146 @@ def _build_mlp(
   return nn.Sequential(*layers)
 
 
+class TemporalAdaptEncoder(nn.Module):
+  """1D-CNN temporal proprioception encoder handling mjlab's per-term history layout."""
+
+  def __init__(
+    self,
+    term_dims: tuple[int, ...] | list[int],
+    history_length: int,
+    latent_dim: int = 64,
+    activation: str = "elu",
+  ):
+    super().__init__()
+    self.term_dims = tuple(int(d) for d in term_dims)
+    self.history_length = int(history_length)
+    self.latent_dim = int(latent_dim)
+    self.split_sizes = tuple(d * self.history_length for d in self.term_dims)
+    self.frame_dim = sum(self.term_dims)
+    self.input_dim = self.frame_dim * self.history_length
+    act = resolve_nn_activation(activation)
+    self.convs = nn.Sequential(
+      nn.Conv1d(self.frame_dim, 128, kernel_size=3, padding=1),
+      act,
+      nn.Conv1d(128, 128, kernel_size=3, padding=1),
+      act,
+      nn.Conv1d(128, 64, kernel_size=3, stride=2, padding=1),
+      act,
+    )
+    conv_out_len = (self.history_length + 1) // 2
+    head_in = 64 * conv_out_len + 2 * self.frame_dim
+    self.head = nn.Sequential(
+      _build_mlp(head_in, self.latent_dim, (256, 128), activation),
+      nn.LayerNorm(self.latent_dim),
+    )
+
+  def forward(self, obs: torch.Tensor) -> torch.Tensor:
+    chunks = torch.split(obs, self.split_sizes, dim=-1)
+    seq = torch.cat(
+      [
+        chunk.reshape(-1, self.history_length, width)
+        for chunk, width in zip(chunks, self.term_dims, strict=True)
+      ],
+      dim=-1,
+    )
+    latest = seq[:, -1, :]
+    delta = latest - seq[:, 0, :]
+    temporal = self.convs(seq.transpose(1, 2)).flatten(1)
+    return self.head(torch.cat((temporal, latest, delta), dim=-1))
+
+
+def infer_actor_term_layout(
+  env, num_obs: int
+) -> tuple[tuple[int, ...], int] | None:
+  """Read per-term dims and history_length from mjlab's observation_manager."""
+  base_env = getattr(env, "unwrapped", env)
+  manager = getattr(base_env, "observation_manager", None)
+  cfg = getattr(base_env, "cfg", None)
+  if manager is not None and cfg is not None:
+    obs_cfgs = getattr(cfg, "observations", None)
+    actor_cfg = obs_cfgs.get("actor") if isinstance(obs_cfgs, dict) else None
+    hist = int(getattr(actor_cfg, "history_length", 1) or 1)
+    if hist >= 3 and "actor" in getattr(manager, "group_obs_term_dim", {}):
+      raw_dims = [int(np.prod(s)) for s in manager.group_obs_term_dim["actor"]]
+      if raw_dims and all(d % hist == 0 for d in raw_dims):
+        term_dims = tuple(d // hist for d in raw_dims)
+        if sum(term_dims) * hist == num_obs:
+          return term_dims, hist
+  frame_dim = sum(DEFAULT_ACTOR_TERM_DIMS)
+  if num_obs % frame_dim == 0 and (num_obs // frame_dim) >= 3:
+    return DEFAULT_ACTOR_TERM_DIMS, num_obs // frame_dim
+  return None
+
+
+def extract_settle_phys_targets(
+  env, device: torch.device | str
+) -> torch.Tensor | None:
+  """Extract exact 10-dim physical supervision targets from the live SETTLE env."""
+  base_env = getattr(env, "unwrapped", env)
+  cmd_mgr = getattr(base_env, "command_manager", None)
+  if cmd_mgr is None or "twist" not in getattr(cmd_mgr, "active_terms", ()):
+    return None
+  term = cmd_mgr.get_term("twist")
+  robot = base_env.scene["robot"]
+  yaw = yaw_quat(robot.data.root_link_quat_w)
+  load_b = quat_apply_inverse(yaw[:, None, :].expand(-1, 4, -1), term.applied_load)
+  net_force_b = load_b.sum(dim=1)
+  lin_vel_xy_b = robot.data.root_link_lin_vel_b[:, :2]
+  over_safe = (term.follow_force.norm(dim=-1, keepdim=True) > 0.0).to(net_force_b.dtype)
+  active_mask = (
+    term.applied_load.norm(dim=-1) > PHYS_MASK_FORCE_THRESHOLD_N
+  ).to(net_force_b.dtype)
+  return torch.cat(
+    (
+      net_force_b / PHYS_FORCE_SCALE,
+      lin_vel_xy_b / PHYS_VEL_SCALE,
+      over_safe,
+      active_mask,
+    ),
+    dim=-1,
+  ).to(device)
+
+
+def compute_phys_aux_loss(
+  pred: torch.Tensor, target: torch.Tensor
+) -> tuple[torch.Tensor, dict[str, float]]:
+  """Compute Huber + BCE physical auxiliary loss and Research-1 acceptance metrics."""
+  loss_force = nn.functional.huber_loss(pred[:, 0:3], target[:, 0:3], delta=0.25)
+  loss_vel = nn.functional.huber_loss(pred[:, 3:5], target[:, 3:5], delta=0.20)
+  loss_over_safe = nn.functional.binary_cross_entropy_with_logits(
+    pred[:, 5], target[:, 5]
+  )
+  loss_mask = nn.functional.binary_cross_entropy_with_logits(
+    pred[:, 6:10], target[:, 6:10]
+  )
+  total = 2.0 * loss_force + 1.5 * loss_vel + 0.5 * loss_over_safe + 0.5 * loss_mask
+
+  with torch.no_grad():
+    f_err = (pred[:, 0:3] - target[:, 0:3]) * PHYS_FORCE_SCALE
+    v_err = (pred[:, 3:5] - target[:, 3:5]) * PHYS_VEL_SCALE
+    os_pred = pred[:, 5] > 0.0
+    os_gt = target[:, 5] > 0.5
+    tp = (os_pred & os_gt).sum().float()
+    fp = (os_pred & ~os_gt).sum().float()
+    fn = (~os_pred & os_gt).sum().float()
+    denom = 2.0 * tp + fp + fn
+    f1 = (2.0 * tp / denom.clamp_min(1.0)) if denom.item() > 0 else torch.tensor(1.0)
+    mask_acc = ((pred[:, 6:10] > 0.0) == (target[:, 6:10] > 0.5)).float().mean()
+    metrics = {
+      "force_x_rmse_N": f_err[:, 0].square().mean().sqrt().item(),
+      "force_y_rmse_N": f_err[:, 1].square().mean().sqrt().item(),
+      "force_xy_rmse_N": f_err[:, 0:2].square().mean().sqrt().item(),
+      "force_z_rmse_N": f_err[:, 2].square().mean().sqrt().item(),
+      "vel_xy_rmse_m_s": v_err.square().mean().sqrt().item(),
+      "over_safe_f1": f1.item(),
+      "over_safe_acc": (os_pred == os_gt).float().mean().item(),
+      "mask_acc": mask_acc.item(),
+    }
+  return total, metrics
+
+
 class SettleActorCritic(ActorCritic):
-  """Actor-Critic with privileged teacher encoder and proprioceptive adapt encoder."""
+  """Actor-Critic with privileged teacher encoder, temporal adapt encoder, and physics head."""
 
   latent_dim = 64
 
@@ -81,6 +235,12 @@ class SettleActorCritic(ActorCritic):
     activation: str = "elu",
     init_noise_std: float = 0.8,
     noise_std_type: str = "scalar",
+    adapt_encoder_type: AdaptEncoderType = "tcn",
+    adapt_term_dims: tuple[int, ...] | list[int] | None = None,
+    adapt_history_length: int = 1,
+    adapt_hidden_dims: tuple[int, ...] | list[int] = (256, 128),
+    use_phys_head: bool = True,
+    detach_student_latent: bool = False,
     **kwargs,
   ):
     super().__init__(
@@ -95,15 +255,87 @@ class SettleActorCritic(ActorCritic):
       **kwargs,
     )
     self.stage: Stage = stage
+    self.activation_name = activation
     self.num_actor_obs = num_actor_obs
     self.num_critic_obs = num_critic_obs
+    self.detach_student_latent = bool(detach_student_latent)
     self.teacher_encoder = nn.Sequential(
       _build_mlp(num_critic_obs, self.latent_dim, (256, 128), activation),
       nn.LayerNorm(self.latent_dim),
     )
-    self.adapt_encoder = nn.Sequential(
-      _build_mlp(num_actor_obs, self.latent_dim, (256, 128), activation),
+    self.adapt_encoder_type: AdaptEncoderType = "mlp"
+    self.adapt_term_dims: tuple[int, ...] | None = None
+    self.adapt_history_length: int = 1
+    self.adapt_hidden_dims: tuple[int, ...] = tuple(int(h) for h in adapt_hidden_dims)
+    self.adapt_encoder: nn.Module = self._build_adapt_encoder(
+      adapt_encoder_type=adapt_encoder_type,
+      term_dims=adapt_term_dims,
+      history_length=adapt_history_length,
+      hidden_dims=self.adapt_hidden_dims,
+    )
+    self.phys_head: nn.Sequential | None = (
+      _build_mlp(self.latent_dim, PHYS_AUX_DIM, (64,), activation)
+      if use_phys_head
+      else None
+    )
+
+  def _build_adapt_encoder(
+    self,
+    *,
+    adapt_encoder_type: AdaptEncoderType,
+    term_dims: tuple[int, ...] | list[int] | None,
+    history_length: int,
+    hidden_dims: tuple[int, ...] | list[int],
+  ) -> nn.Module:
+    if (
+      adapt_encoder_type == "tcn"
+      and term_dims is not None
+      and int(history_length) >= 3
+      and sum(int(d) for d in term_dims) * int(history_length) == self.num_actor_obs
+    ):
+      self.adapt_encoder_type = "tcn"
+      self.adapt_term_dims = tuple(int(d) for d in term_dims)
+      self.adapt_history_length = int(history_length)
+      return TemporalAdaptEncoder(
+        self.adapt_term_dims,
+        self.adapt_history_length,
+        self.latent_dim,
+        self.activation_name,
+      )
+    self.adapt_encoder_type = "mlp"
+    self.adapt_term_dims = None
+    self.adapt_history_length = 1
+    self.adapt_hidden_dims = tuple(int(h) for h in hidden_dims)
+    return nn.Sequential(
+      _build_mlp(
+        self.num_actor_obs,
+        self.latent_dim,
+        self.adapt_hidden_dims,
+        self.activation_name,
+      ),
       nn.LayerNorm(self.latent_dim),
+    )
+
+  def rebuild_adapt_modules(
+    self,
+    *,
+    adapt_encoder_type: AdaptEncoderType,
+    term_dims: tuple[int, ...] | list[int] | None = None,
+    history_length: int = 1,
+    hidden_dims: tuple[int, ...] | list[int] = (256, 128),
+    use_phys_head: bool = True,
+  ) -> None:
+    device = next(self.parameters()).device
+    self.adapt_encoder = self._build_adapt_encoder(
+      adapt_encoder_type=adapt_encoder_type,
+      term_dims=term_dims,
+      history_length=history_length,
+      hidden_dims=hidden_dims,
+    ).to(device)
+    self.phys_head = (
+      _build_mlp(self.latent_dim, PHYS_AUX_DIM, (64,), self.activation_name).to(device)
+      if use_phys_head
+      else None
     )
 
   def teacher_latent(self, critic_obs: torch.Tensor) -> torch.Tensor:
@@ -112,8 +344,23 @@ class SettleActorCritic(ActorCritic):
   def student_latent(self, obs: torch.Tensor) -> torch.Tensor:
     return self.adapt_encoder(obs)
 
+  def predict_physics_from_latent(self, latent: torch.Tensor) -> torch.Tensor:
+    if self.phys_head is None:
+      raise RuntimeError("Physics auxiliary head is disabled on this policy.")
+    return self.phys_head(latent)
+
+  def predict_physics(self, obs: torch.Tensor) -> torch.Tensor:
+    return self.predict_physics_from_latent(self.student_latent(obs))
+
+  def act_with_latent(self, obs: torch.Tensor, latent: torch.Tensor) -> torch.Tensor:
+    return self.actor(torch.cat((obs, latent), dim=-1))
+
   def _actor_input(
-    self, obs: torch.Tensor, critic_obs: torch.Tensor | None = None
+    self,
+    obs: torch.Tensor,
+    critic_obs: torch.Tensor | None = None,
+    *,
+    detach_latent: bool | None = None,
   ) -> torch.Tensor:
     if self.stage == "teacher":
       if critic_obs is None:
@@ -121,6 +368,11 @@ class SettleActorCritic(ActorCritic):
       latent = self.teacher_latent(critic_obs)
     else:
       latent = self.student_latent(obs)
+      should_detach = (
+        self.detach_student_latent if detach_latent is None else detach_latent
+      )
+      if should_detach:
+        latent = latent.detach()
     return torch.cat((obs, latent), dim=-1)
 
   def update_distribution(
@@ -161,6 +413,8 @@ class SettleExport(nn.Module):
     policy: SettleActorCritic,
     obs_normalizer: nn.Module,
     privileged_obs_normalizer: nn.Module,
+    *,
+    export_phys_head: bool = False,
   ):
     super().__init__()
     self.is_teacher = policy.stage == "teacher"
@@ -181,19 +435,28 @@ class SettleExport(nn.Module):
       .eval()
     )
     self.actor = copy.deepcopy(policy.actor).cpu().eval()
+    self.export_phys_head = bool(
+      export_phys_head and not self.is_teacher and policy.phys_head is not None
+    )
+    self.phys_head = (
+      copy.deepcopy(policy.phys_head).cpu().eval() if self.export_phys_head else None
+    )
 
-  def forward(self, obs: torch.Tensor) -> torch.Tensor:
+  def forward(self, obs: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     proprio = self.obs_normalizer(obs[:, : self.public_dim])
     if self.is_teacher:
       enc_in = self.private_normalizer(obs[:, self.public_dim :])
     else:
       enc_in = proprio
     latent = self.encoder(enc_in)
-    return self.actor(torch.cat((proprio, latent), dim=-1))
+    actions = self.actor(torch.cat((proprio, latent), dim=-1))
+    if self.export_phys_head and self.phys_head is not None:
+      return actions, self.phys_head(latent)
+    return actions
 
 
 class SettlePPO(PPO):
-  """Three-stage PPO + latent adaptation + optional lower-body AMP discriminator."""
+  """Three-stage PPO + action/physics-supervised adaptation + gradient-isolated finetune."""
 
   max_action_std = 0.60
   min_action_std = 0.15
@@ -209,6 +472,15 @@ class SettlePPO(PPO):
     amploss_coef: float = 1.0,
     mirror_helper: SettleMirrorHelper | None = None,
     mirror_loss_coef: float = 0.0,
+    adapt_lr: float = 3e-4,
+    adapt_min_lr: float = 3e-5,
+    adapt_total_iters: int = 10_000,
+    adapt_action_distill_coef: float = 2.0,
+    adapt_phys_aux_coef: float = 1.0,
+    adapt_mirror_coef: float = 1.0,
+    finetune_encoder_mode: FinetuneEncoderMode = "detach",
+    finetune_phys_aux_coef: float = 0.5,
+    finetune_phys_lr: float = 1e-4,
     **kwargs,
   ):
     super().__init__(policy, **kwargs)
@@ -219,6 +491,19 @@ class SettlePPO(PPO):
     self.amploss_coef = amploss_coef
     self.mirror_helper = mirror_helper
     self.mirror_loss_coef = float(mirror_loss_coef)
+    self.adapt_lr = float(adapt_lr)
+    self.adapt_min_lr = float(adapt_min_lr)
+    self.adapt_total_iters = max(int(adapt_total_iters), 1)
+    self.adapt_action_distill_coef = float(adapt_action_distill_coef)
+    self.adapt_phys_aux_coef = float(adapt_phys_aux_coef)
+    self.adapt_mirror_coef = float(adapt_mirror_coef)
+    self.finetune_encoder_mode: FinetuneEncoderMode = finetune_encoder_mode
+    self.finetune_phys_aux_coef = float(finetune_phys_aux_coef)
+    self.finetune_phys_lr = float(finetune_phys_lr)
+    self.adapt_step: int = 0
+    self.phys_targets: torch.Tensor | None = None
+    self.has_phys_targets: bool = False
+    self.last_phys_metrics: dict[str, float] = {}
     self.amp_storage: ReplayBuffer | None = None
     if discriminator is not None:
       discriminator.to(self.device)
@@ -226,41 +511,150 @@ class SettlePPO(PPO):
         discriminator.input_dim // 2, amp_replay_buffer_size, self.device
       )
 
+    self.settle_policy.detach_student_latent = (
+      policy.stage == "finetune" and self.finetune_encoder_mode in ("detach", "freeze")
+    )
+    self._rebuild_optimizers()
+
+  def _adapt_params(self) -> list[nn.Parameter]:
+    return [
+      p
+      for name, p in self.settle_policy.named_parameters()
+      if name.startswith(("adapt_encoder.", "phys_head."))
+    ]
+
+  def _rebuild_optimizers(self) -> None:
+    policy = self.settle_policy
     if policy.stage == "teacher":
       ppo_params = [
         p
         for name, p in policy.named_parameters()
-        if not name.startswith("adapt_encoder.")
+        if not name.startswith(("adapt_encoder.", "phys_head."))
       ]
     elif policy.stage == "finetune":
+      excluded = (
+        ("teacher_encoder.", "adapt_encoder.", "phys_head.")
+        if self.finetune_encoder_mode in ("detach", "freeze")
+        else ("teacher_encoder.",)
+      )
       ppo_params = [
         p
         for name, p in policy.named_parameters()
-        if not name.startswith("teacher_encoder.")
+        if not name.startswith(excluded)
       ]
     else:
       ppo_params = list(policy.parameters())
 
     param_groups: list[dict] = [{"params": ppo_params, "name": "policy"}]
-    if discriminator is not None:
+    if self.discriminator is not None:
       param_groups.extend(
         [
           {
-            "params": discriminator.trunk.parameters(),
+            "params": self.discriminator.trunk.parameters(),
             "weight_decay": 1e-3,
             "name": "amp_trunk",
           },
           {
-            "params": discriminator.amp_linear.parameters(),
+            "params": self.discriminator.amp_linear.parameters(),
             "weight_decay": 1e-2,
             "name": "amp_head",
           },
         ]
       )
     self.optimizer = optim.Adam(param_groups, lr=self.learning_rate)
-    self.adapt_optimizer = optim.Adam(policy.adapt_encoder.parameters(), lr=3e-4)
+    adapt_init_lr = (
+      self.finetune_phys_lr if policy.stage == "finetune" else self.adapt_lr
+    )
+    self.adapt_optimizer = optim.Adam(self._adapt_params(), lr=adapt_init_lr)
     if policy.stage == "adapt":
       self.learning_rate = self.adapt_optimizer.param_groups[0]["lr"]
+
+  def init_storage(
+    self,
+    training_type,
+    num_envs,
+    num_transitions_per_env,
+    actor_obs_shape,
+    critic_obs_shape,
+    actions_shape,
+  ):
+    super().init_storage(
+      training_type,
+      num_envs,
+      num_transitions_per_env,
+      actor_obs_shape,
+      critic_obs_shape,
+      actions_shape,
+    )
+    self.phys_targets = torch.zeros(
+      num_transitions_per_env,
+      num_envs,
+      PHYS_AUX_DIM,
+      device=self.device,
+      dtype=torch.float32,
+    )
+    self.has_phys_targets = False
+
+  def record_phys_targets(self, targets: torch.Tensor | None) -> None:
+    if (
+      targets is not None
+      and self.phys_targets is not None
+      and self.storage.step < self.phys_targets.shape[0]
+    ):
+      self.phys_targets[self.storage.step].copy_(targets.to(self.device))
+      self.has_phys_targets = True
+
+  def _iter_mini_batches(self, num_mini_batches: int, num_epochs: int):
+    storage = self.storage
+    valid_indices = torch.nonzero(
+      storage.valid_masks.flatten(), as_tuple=False
+    ).squeeze(-1)
+    batch_size = valid_indices.numel()
+    if batch_size < num_mini_batches:
+      raise RuntimeError(
+        f"Only {batch_size} valid transitions are available for "
+        f"{num_mini_batches} mini-batches."
+      )
+    mini_batch_size = batch_size // num_mini_batches
+    permutation = torch.randperm(batch_size, requires_grad=False, device=self.device)
+    indices = valid_indices[permutation[: num_mini_batches * mini_batch_size]]
+
+    observations = storage.observations.flatten(0, 1)
+    privileged_observations = (
+      storage.privileged_observations.flatten(0, 1)
+      if storage.privileged_observations is not None
+      else observations
+    )
+    actions = storage.actions.flatten(0, 1)
+    values = storage.values.flatten(0, 1)
+    returns = storage.returns.flatten(0, 1)
+    old_actions_log_prob = storage.actions_log_prob.flatten(0, 1)
+    advantages = storage.advantages.flatten(0, 1)
+    old_mu = storage.mu.flatten(0, 1)
+    old_sigma = storage.sigma.flatten(0, 1)
+    phys_targets = (
+      self.phys_targets.flatten(0, 1)
+      if self.has_phys_targets and self.phys_targets is not None
+      else None
+    )
+
+    for _ in range(num_epochs):
+      for i in range(num_mini_batches):
+        start = i * mini_batch_size
+        end = (i + 1) * mini_batch_size
+        batch_idx = indices[start:end]
+        yield (
+          observations[batch_idx],
+          privileged_observations[batch_idx],
+          actions[batch_idx],
+          values[batch_idx],
+          advantages[batch_idx],
+          returns[batch_idx],
+          old_actions_log_prob[batch_idx],
+          old_mu[batch_idx],
+          old_sigma[batch_idx],
+          phys_targets[batch_idx] if phys_targets is not None else None,
+        )
 
   def _clamp_action_std(self) -> None:
     with torch.no_grad():
@@ -302,9 +696,14 @@ class SettlePPO(PPO):
     mean_grad_pen_loss = 0.0
     mean_policy_pred = 0.0
     mean_expert_pred = 0.0
+    mean_phys_loss = 0.0
+    phys_metric_sums: dict[str, float] = {}
+    phys_batches = 0
     use_mirror = self.mirror_helper is not None and self.mirror_loss_coef > 0.0
+    stage = self.settle_policy.stage
+    has_phys_head = self.settle_policy.phys_head is not None
 
-    generator = self.storage.mini_batch_generator(
+    generator = self._iter_mini_batches(
       self.num_mini_batches, self.num_learning_epochs
     )
     use_amp = (
@@ -340,9 +739,7 @@ class SettlePPO(PPO):
         old_actions_log_prob_batch,
         old_mu_batch,
         old_sigma_batch,
-        _hid_states_batch,
-        _masks_batch,
-        _rnd_state_batch,
+        phys_batch,
       ) = batch
       if self.normalize_advantage_per_mini_batch:
         with torch.no_grad():
@@ -445,10 +842,54 @@ class SettlePPO(PPO):
         mean_policy_pred += policy_d.mean().item()
         mean_expert_pred += expert_d.mean().item()
 
+      # In joint finetune mode, optionally co-train the auxiliary physics head inside RL loss.
+      if (
+        stage == "finetune"
+        and self.finetune_encoder_mode == "joint"
+        and self.finetune_phys_aux_coef > 0.0
+        and phys_batch is not None
+        and has_phys_head
+      ):
+        phys_pred = self.settle_policy.predict_physics(obs_batch)
+        phys_loss, p_metrics = compute_phys_aux_loss(phys_pred, phys_batch)
+        loss = loss + self.finetune_phys_aux_coef * phys_loss
+        mean_phys_loss += phys_loss.item()
+        for k, v in p_metrics.items():
+          phys_metric_sums[k] = phys_metric_sums.get(k, 0.0) + v
+        phys_batches += 1
+
       self.optimizer.zero_grad()
       loss.backward()
       nn.utils.clip_grad_norm_(self.settle_policy.parameters(), self.max_grad_norm)
       self.optimizer.step()
+
+      # Gradient-isolated physics refinement (or diagnostic eval) during finetune.
+      if stage == "finetune" and phys_batch is not None and has_phys_head:
+        if (
+          self.finetune_encoder_mode == "detach"
+          and self.finetune_phys_aux_coef > 0.0
+        ):
+          phys_pred = self.settle_policy.predict_physics(obs_batch)
+          phys_loss, p_metrics = compute_phys_aux_loss(phys_pred, phys_batch)
+          self.adapt_optimizer.zero_grad()
+          (self.finetune_phys_aux_coef * phys_loss).backward()
+          nn.utils.clip_grad_norm_(self._adapt_params(), self.max_grad_norm)
+          self.adapt_optimizer.step()
+          mean_phys_loss += phys_loss.item()
+          for k, v in p_metrics.items():
+            phys_metric_sums[k] = phys_metric_sums.get(k, 0.0) + v
+          phys_batches += 1
+        elif (
+          self.finetune_encoder_mode == "freeze"
+          or self.finetune_phys_aux_coef <= 0.0
+        ):
+          with torch.no_grad():
+            phys_pred = self.settle_policy.predict_physics(obs_batch)
+            phys_loss, p_metrics = compute_phys_aux_loss(phys_pred, phys_batch)
+          mean_phys_loss += phys_loss.item()
+          for k, v in p_metrics.items():
+            phys_metric_sums[k] = phys_metric_sums.get(k, 0.0) + v
+          phys_batches += 1
 
       mean_value_loss += value_loss.item()
       mean_surrogate_loss += surrogate_loss.item()
@@ -459,6 +900,7 @@ class SettlePPO(PPO):
     mean_surrogate_loss /= num_updates
     mean_entropy /= num_updates
     self.storage.clear()
+    self.has_phys_targets = False
     self._clamp_action_std()
     stats = {
       "value_function": mean_value_loss,
@@ -472,6 +914,13 @@ class SettlePPO(PPO):
       stats["grad_pen"] = mean_grad_pen_loss / num_updates
       stats["amp_policy_pred"] = mean_policy_pred / num_updates
       stats["amp_expert_pred"] = mean_expert_pred / num_updates
+    if phys_batches > 0:
+      stats["phys_aux"] = mean_phys_loss / phys_batches
+      self.last_phys_metrics = {
+        k: v / phys_batches for k, v in phys_metric_sums.items()
+      }
+    else:
+      self.last_phys_metrics = {}
     return stats
 
   def update(self) -> dict[str, float]:
@@ -479,30 +928,146 @@ class SettlePPO(PPO):
     if stage == "finetune":
       return self._ppo_update()
 
-    loss_sum = torch.zeros((), device=self.device)
+    if stage == "adapt":
+      progress = min(self.adapt_step / self.adapt_total_iters, 1.0)
+      lr = self.adapt_min_lr + 0.5 * (self.adapt_lr - self.adapt_min_lr) * (
+        1.0 + math.cos(math.pi * progress)
+      )
+      for pg in self.adapt_optimizer.param_groups:
+        pg["lr"] = lr
+      self.learning_rate = lr
+      self.adapt_step += 1
+
+    latent_sum = 0.0
+    action_sum = 0.0
+    phys_sum = 0.0
+    mirror_sum = 0.0
+    phys_metric_sums: dict[str, float] = {}
     batches = 0
+    phys_batches = 0
     epochs = 1 if stage == "teacher" else self.num_learning_epochs
-    for batch in self.storage.mini_batch_generator(self.num_mini_batches, epochs):
+    use_action_distill = stage == "adapt" and self.adapt_action_distill_coef > 0.0
+    use_phys = (
+      self.settle_policy.phys_head is not None
+      and self.has_phys_targets
+      and self.adapt_phys_aux_coef > 0.0
+    )
+    use_mirror = (
+      stage == "adapt"
+      and self.mirror_helper is not None
+      and self.adapt_mirror_coef > 0.0
+    )
+
+    for batch in self._iter_mini_batches(self.num_mini_batches, epochs):
       obs_batch, critic_obs_batch = batch[0], batch[1]
+      phys_batch = batch[9]
       with torch.no_grad():
         target = self.settle_policy.teacher_latent(critic_obs_batch)
+        a_teacher = (
+          self.settle_policy.act_with_latent(obs_batch, target)
+          if (use_action_distill or use_mirror)
+          else None
+        )
       pred = self.settle_policy.student_latent(obs_batch)
-      loss = torch.nn.functional.mse_loss(pred, target)
+      loss_latent = nn.functional.mse_loss(pred, target)
+      total_loss = loss_latent
+
+      a_student = None
+      if use_action_distill or use_mirror:
+        a_student = self.settle_policy.act_with_latent(obs_batch, pred)
+      if use_action_distill and a_student is not None and a_teacher is not None:
+        loss_action = nn.functional.mse_loss(a_student, a_teacher)
+        total_loss = total_loss + self.adapt_action_distill_coef * loss_action
+        action_sum += loss_action.item()
+
+      if use_phys and phys_batch is not None:
+        phys_pred = self.settle_policy.predict_physics_from_latent(pred)
+        loss_phys, p_metrics = compute_phys_aux_loss(phys_pred, phys_batch)
+        total_loss = total_loss + self.adapt_phys_aux_coef * loss_phys
+        phys_sum += loss_phys.item()
+        for k, v in p_metrics.items():
+          phys_metric_sums[k] = phys_metric_sums.get(k, 0.0) + v
+        phys_batches += 1
+
+      if (
+        use_mirror
+        and self.mirror_helper is not None
+        and a_student is not None
+        and a_teacher is not None
+      ):
+        m_obs, _ = self.mirror_helper.mirror_obs(obs_batch, critic_obs_batch)
+        z_student_m = self.settle_policy.student_latent(m_obs)
+        a_student_m = self.settle_policy.act_with_latent(m_obs, z_student_m)
+        loss_mirror = 0.5 * nn.functional.mse_loss(
+          a_student_m, self.mirror_helper.mirror_actions(a_student)
+        ) + 0.5 * nn.functional.mse_loss(
+          a_student_m, self.mirror_helper.mirror_actions(a_teacher)
+        )
+        total_loss = total_loss + self.adapt_mirror_coef * loss_mirror
+        mirror_sum += loss_mirror.item()
+
       self.adapt_optimizer.zero_grad()
-      loss.backward()
-      nn.utils.clip_grad_norm_(
-        self.settle_policy.adapt_encoder.parameters(), self.max_grad_norm
-      )
+      total_loss.backward()
+      nn.utils.clip_grad_norm_(self._adapt_params(), self.max_grad_norm)
       self.adapt_optimizer.step()
-      loss_sum += loss.detach()
+      # Clear gradients accumulated on frozen actor during action/mirror distillation.
+      if use_action_distill or use_mirror:
+        self.settle_policy.actor.zero_grad(set_to_none=True)
+
+      latent_sum += loss_latent.item()
       batches += 1
 
-    stats: dict[str, float] = {"latent_mse": (loss_sum / max(batches, 1)).item()}
+    denom = max(batches, 1)
+    stats: dict[str, float] = {"latent_mse": latent_sum / denom}
+    if use_action_distill:
+      stats["action_distill"] = action_sum / denom
+    if phys_batches > 0:
+      stats["phys_aux"] = phys_sum / phys_batches
+      self.last_phys_metrics = {
+        k: v / phys_batches for k, v in phys_metric_sums.items()
+      }
+    else:
+      self.last_phys_metrics = {}
+    if use_mirror:
+      stats["adapt_mirror"] = mirror_sum / denom
+
     if stage == "adapt":
       self.storage.clear()
+      self.has_phys_targets = False
     else:
       stats.update(self._ppo_update())
     return stats
+
+
+def _detect_checkpoint_adapt_spec(
+  model_state_dict: dict[str, torch.Tensor],
+  infos: dict | None,
+  num_obs: int,
+  fallback_layout: tuple[tuple[int, ...], int] | None,
+) -> tuple[AdaptEncoderType, tuple[int, ...] | None, int, tuple[int, ...], bool]:
+  """Infer adapt_encoder architecture and phys_head presence from a checkpoint."""
+  has_phys_head = "phys_head.0.weight" in model_state_dict
+  infos = infos or {}
+  if "adapt_encoder.convs.0.weight" in model_state_dict:
+    term_dims = infos.get("adapt_term_dims")
+    hist = infos.get("adapt_history_length")
+    if term_dims is not None and hist is not None:
+      return "tcn", tuple(int(d) for d in term_dims), int(hist), (256, 128), has_phys_head
+    if fallback_layout is not None:
+      return "tcn", fallback_layout[0], fallback_layout[1], (256, 128), has_phys_head
+    frame_dim = sum(DEFAULT_ACTOR_TERM_DIMS)
+    if num_obs % frame_dim == 0:
+      return "tcn", DEFAULT_ACTOR_TERM_DIMS, num_obs // frame_dim, (256, 128), has_phys_head
+    raise ValueError("Cannot infer TCN actor term layout for checkpoint.")
+
+  hidden: list[int] = []
+  idx = 0
+  while f"adapt_encoder.0.{idx}.weight" in model_state_dict:
+    hidden.append(int(model_state_dict[f"adapt_encoder.0.{idx}.weight"].shape[0]))
+    idx += 2
+  # Last linear maps to latent_dim; preceding linears are hidden dims.
+  hidden_dims = tuple(hidden[:-1]) if len(hidden) >= 2 else (256, 128)
+  return "mlp", None, 1, hidden_dims, has_phys_head
 
 
 class SettleRunner(OnPolicyRunner):
@@ -537,11 +1102,23 @@ class SettleRunner(OnPolicyRunner):
     self.privileged_obs_type = "critic"
     num_privileged_obs = extras["observations"]["critic"].shape[1]
 
+    self._actor_layout = infer_actor_term_layout(self.env, num_obs)
+    adapt_encoder_type: AdaptEncoderType = train_cfg.get("adapt_encoder_type", "tcn")
+    adapt_hidden_dims = tuple(train_cfg.get("adapt_hidden_dims", (256, 128)))
+    use_phys_head = bool(train_cfg.get("use_phys_head", True))
+    term_dims = self._actor_layout[0] if self._actor_layout is not None else None
+    hist_len = self._actor_layout[1] if self._actor_layout is not None else 1
+
     policy = SettleActorCritic(
       num_obs,
       num_privileged_obs,
       self.env.num_actions,
       stage=self.stage,
+      adapt_encoder_type=adapt_encoder_type,
+      adapt_term_dims=term_dims,
+      adapt_history_length=hist_len,
+      adapt_hidden_dims=adapt_hidden_dims,
+      use_phys_head=use_phys_head,
       **self.policy_cfg,
     ).to(self.device)
 
@@ -596,13 +1173,21 @@ class SettleRunner(OnPolicyRunner):
       self.privileged_obs_normalizer = nn.Identity().to(self.device)
 
     mirror_loss_coef = float(train_cfg.get("mirror_loss_coef", 1.0))
+    adapt_mirror_coef = float(train_cfg.get("adapt_mirror_coef", 1.0))
+    need_mirror = (
+      log_dir is not None
+      and (
+        (self.stage != "adapt" and mirror_loss_coef > 0.0)
+        or (self.stage == "adapt" and adapt_mirror_coef > 0.0)
+      )
+    )
     mirror_helper = (
       SettleMirrorHelper(
         self.env,
         obs_normalizer=self.obs_normalizer,
         privileged_obs_normalizer=self.privileged_obs_normalizer,
       )
-      if mirror_loss_coef > 0.0 and log_dir is not None and self.stage != "adapt"
+      if need_mirror
       else None
     )
     self.alg = SettlePPO(
@@ -613,6 +1198,15 @@ class SettleRunner(OnPolicyRunner):
       amp_replay_buffer_size=int(train_cfg.get("amp_replay_buffer_size", 100_000)),
       mirror_helper=mirror_helper,
       mirror_loss_coef=mirror_loss_coef,
+      adapt_lr=float(train_cfg.get("adapt_lr", 3e-4)),
+      adapt_min_lr=float(train_cfg.get("adapt_min_lr", 3e-5)),
+      adapt_total_iters=int(train_cfg.get("max_iterations", 10_000)),
+      adapt_action_distill_coef=float(train_cfg.get("adapt_action_distill_coef", 2.0)),
+      adapt_phys_aux_coef=float(train_cfg.get("adapt_phys_aux_coef", 1.0)),
+      adapt_mirror_coef=adapt_mirror_coef,
+      finetune_encoder_mode=train_cfg.get("finetune_encoder_mode", "detach"),
+      finetune_phys_aux_coef=float(train_cfg.get("finetune_phys_aux_coef", 0.5)),
+      finetune_phys_lr=float(train_cfg.get("finetune_phys_lr", 1e-4)),
       device=self.device,
       **self.alg_cfg,
       multi_gpu_cfg=self.multi_gpu_cfg,
@@ -635,11 +1229,6 @@ class SettleRunner(OnPolicyRunner):
     self.git_status_repos = []
 
   def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):
-    if not self.use_amp:
-      return super().learn(
-        num_learning_iterations, init_at_random_ep_len=init_at_random_ep_len
-      )
-
     if self.log_dir is not None and self.writer is None and not self.disable_logs:
       from torch.utils.tensorboard import SummaryWriter
 
@@ -651,11 +1240,16 @@ class SettleRunner(OnPolicyRunner):
         self.env.episode_length_buf, high=int(self.env.max_episode_length)
       )
 
-    obs, extras = _unpack_obs(self.env.get_observations())
-    privileged_obs = extras["observations"][self.privileged_obs_type].to(self.device)
-    amp_obs = extras["observations"]["amp"].to(self.device)
-    obs = obs.to(self.device)
     self.train_mode()
+    obs, extras = _unpack_obs(self.env.get_observations())
+    obs = self.obs_normalizer(obs.to(self.device))
+    privileged_obs = self.privileged_obs_normalizer(
+      extras["observations"][self.privileged_obs_type].to(self.device)
+    )
+    amp_obs = (
+      extras["observations"]["amp"].to(self.device) if self.use_amp else None
+    )
+    phys_targets = extract_settle_phys_targets(self.env, self.device)
 
     ep_infos = []
     rewbuffer = deque(maxlen=500)
@@ -665,7 +1259,6 @@ class SettleRunner(OnPolicyRunner):
       self.env.num_envs, dtype=torch.float, device=self.device
     )
 
-    assert self.alg.discriminator is not None
     start_iter = self.current_learning_iteration
     tot_iter = start_iter + num_learning_iterations
     for it in range(start_iter, tot_iter):
@@ -674,6 +1267,7 @@ class SettleRunner(OnPolicyRunner):
       with torch.inference_mode():
         for _ in range(self.num_steps_per_env):
           actions = self.alg.act(obs, privileged_obs)
+          self.alg.record_phys_targets(phys_targets)
           obs, rewards, dones, infos = _unpack_step(
             *self.env.step(actions.to(self.env.device))
           )
@@ -681,19 +1275,19 @@ class SettleRunner(OnPolicyRunner):
           privileged_obs = self.privileged_obs_normalizer(
             infos["observations"][self.privileged_obs_type].to(self.device)
           )
-          next_amp_obs = infos["observations"]["amp"].to(self.device)
+          phys_targets = extract_settle_phys_targets(self.env, self.device)
           rewards = rewards.to(self.device)
           dones = dones.to(self.device)
 
-          # Blend task and lower-body style rewards using amp_task_reward_lerp.
-          # Only record non-terminal transitions so episode resets do not create jumps.
-          valid = dones == 0
-          rewards = self.alg.discriminator.predict_amp_reward(
-            amp_obs, next_amp_obs, rewards, normalizer=self.alg.amp_normalizer
-          )[0]
-          if valid.any():
-            self.alg.record_amp_transition(amp_obs[valid], next_amp_obs[valid])
-          amp_obs = next_amp_obs
+          if self.use_amp and self.alg.discriminator is not None and amp_obs is not None:
+            next_amp_obs = infos["observations"]["amp"].to(self.device)
+            valid = dones == 0
+            rewards = self.alg.discriminator.predict_amp_reward(
+              amp_obs, next_amp_obs, rewards, normalizer=self.alg.amp_normalizer
+            )[0]
+            if valid.any():
+              self.alg.record_amp_transition(amp_obs[valid], next_amp_obs[valid])
+            amp_obs = next_amp_obs
 
           self.alg.process_env_step(rewards, dones, infos)
 
@@ -726,6 +1320,8 @@ class SettleRunner(OnPolicyRunner):
         if step_counts:
           for key, value in step_metrics(torch.stack(step_counts).sum(0)).items():
             self.writer.add_scalar(key, value, it)
+        for key, value in self.alg.last_phys_metrics.items():
+          self.writer.add_scalar(f"PhysAux/{key}", value, it)
         if it % self.save_interval == 0:
           self.save(os.path.join(self.log_dir, f"model_{it}.pt"))
       ep_infos.clear()
@@ -748,12 +1344,24 @@ class SettleRunner(OnPolicyRunner):
       self.alg.discriminator.train()
 
   def save(self, path: str, infos=None) -> None:
+    pol = self.alg.settle_policy
+    meta = {
+      **(infos or {}),
+      "settle_stage": self.stage,
+      "adapt_encoder_type": pol.adapt_encoder_type,
+      "adapt_term_dims": list(pol.adapt_term_dims) if pol.adapt_term_dims else None,
+      "adapt_history_length": pol.adapt_history_length,
+      "adapt_hidden_dims": list(pol.adapt_hidden_dims),
+      "use_phys_head": pol.phys_head is not None,
+      "finetune_encoder_mode": self.alg.finetune_encoder_mode,
+      "adapt_step": self.alg.adapt_step,
+    }
     saved_dict = {
       "model_state_dict": self.alg.policy.state_dict(),
       "optimizer_state_dict": self.alg.optimizer.state_dict(),
       "adapt_optimizer_state_dict": self.alg.adapt_optimizer.state_dict(),
       "iter": self.current_learning_iteration,
-      "infos": {**(infos or {}), "settle_stage": self.stage},
+      "infos": meta,
     }
     if self.alg.discriminator is not None:
       saved_dict["discriminator_state_dict"] = self.alg.discriminator.state_dict()
@@ -765,6 +1373,94 @@ class SettleRunner(OnPolicyRunner):
       )
     torch.save(saved_dict, path)
 
+  def _load_policy_weights(
+    self,
+    model_state_dict: dict[str, torch.Tensor],
+    infos: dict | None,
+    *,
+    stage_transfer: bool,
+  ) -> None:
+    pol = self.alg.settle_policy
+    if stage_transfer and self.stage == "adapt":
+      # Reuse teacher actor/critic/teacher_encoder strictly; initialize fresh upgraded
+      # adapt_encoder / phys_head when transferring from a legacy teacher checkpoint.
+      target_sd = pol.state_dict()
+      merged = dict(target_sd)
+      adapt_keys = [k for k in target_sd if k.startswith("adapt_encoder.")]
+      phys_keys = [k for k in target_sd if k.startswith("phys_head.")]
+      core_keys = [k for k in target_sd if not k.startswith(("adapt_encoder.", "phys_head."))]
+      for k in core_keys:
+        if k not in model_state_dict or model_state_dict[k].shape != target_sd[k].shape:
+          raise RuntimeError(
+            f"Incompatible teacher checkpoint parameter {k!r} for adapt transfer."
+          )
+        merged[k] = model_state_dict[k]
+      adapt_compat = all(
+        k in model_state_dict and model_state_dict[k].shape == target_sd[k].shape
+        for k in adapt_keys
+      )
+      if adapt_compat:
+        for k in adapt_keys:
+          merged[k] = model_state_dict[k]
+      else:
+        print(
+          f"[INFO] Initialized fresh {pol.adapt_encoder_type} adapt_encoder "
+          f"(source teacher used a different adapt_encoder layout).",
+          flush=True,
+        )
+      phys_compat = bool(phys_keys) and all(
+        k in model_state_dict and model_state_dict[k].shape == target_sd[k].shape
+        for k in phys_keys
+      )
+      if phys_compat:
+        for k in phys_keys:
+          merged[k] = model_state_dict[k]
+      elif phys_keys:
+        print(
+          "[INFO] Initialized fresh explicit physics auxiliary head for adapt stage.",
+          flush=True,
+        )
+      pol.load_state_dict(merged, strict=True)
+      return
+
+    enc_type, term_dims, hist_len, hidden_dims, ckpt_has_phys = (
+      _detect_checkpoint_adapt_spec(
+        model_state_dict, infos, pol.num_actor_obs, self._actor_layout
+      )
+    )
+    want_phys = ckpt_has_phys or (
+      stage_transfer
+      and self.stage == "finetune"
+      and self.alg.finetune_phys_aux_coef > 0.0
+    )
+    layout_changed = (
+      pol.adapt_encoder_type != enc_type
+      or pol.adapt_term_dims != term_dims
+      or pol.adapt_history_length != hist_len
+      or (enc_type == "mlp" and pol.adapt_hidden_dims != hidden_dims)
+      or ((pol.phys_head is not None) != want_phys)
+    )
+    if layout_changed:
+      pol.rebuild_adapt_modules(
+        adapt_encoder_type=enc_type,
+        term_dims=term_dims,
+        history_length=hist_len,
+        hidden_dims=hidden_dims,
+        use_phys_head=want_phys,
+      )
+      self.alg._rebuild_optimizers()
+
+    if want_phys and not ckpt_has_phys:
+      target_sd = pol.state_dict()
+      merged = dict(target_sd)
+      for k, v in model_state_dict.items():
+        if k not in target_sd or target_sd[k].shape != v.shape:
+          raise RuntimeError(f"Checkpoint parameter mismatch for {k!r}.")
+        merged[k] = v
+      pol.load_state_dict(merged, strict=True)
+    else:
+      pol.load_state_dict(model_state_dict, strict=True)
+
   def load(
     self,
     path: str,
@@ -773,12 +1469,15 @@ class SettleRunner(OnPolicyRunner):
     stage_transfer: bool = False,
   ):
     loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
-    source = (loaded_dict.get("infos") or {}).get("settle_stage")
+    infos = loaded_dict.get("infos") or {}
+    source = infos.get("settle_stage")
     if source != self.stage and not stage_transfer:
       raise ValueError(
         f"{self.stage} policy requires a {self.stage} checkpoint, received {source!r}"
       )
-    self.alg.policy.load_state_dict(loaded_dict["model_state_dict"], strict=True)
+    self._load_policy_weights(
+      loaded_dict["model_state_dict"], infos, stage_transfer=stage_transfer
+    )
     if (
       self.alg.discriminator is not None
       and "discriminator_state_dict" in loaded_dict
@@ -801,6 +1500,9 @@ class SettleRunner(OnPolicyRunner):
         self.alg.learning_rate = self.alg.adapt_optimizer.param_groups[0]["lr"]
     if not stage_transfer:
       self.current_learning_iteration = loaded_dict["iter"]
+      self.alg.adapt_step = int(infos.get("adapt_step", loaded_dict["iter"]))
+    else:
+      self.alg.adapt_step = 0
     return loaded_dict.get("infos")
 
   def get_inference_policy(self, device=None):
@@ -848,7 +1550,7 @@ class SettleActorCfg(RslRlModelCfg):
 
 @dataclass
 class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
-  """Runner config carrying lower-body-only AMP settings for PT2 SETTLE."""
+  """Runner config carrying lower-body AMP, temporal adapt, and physics aux settings."""
 
   amp_motion_files: str = PT2_SETTLE_MOTION_DIR
   amp_body_names: tuple[str, ...] = PT2_LOWER_AMP_BODY_NAMES
@@ -859,6 +1561,18 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
   amp_replay_buffer_size: int = 100_000
   mirror_loss_coef: float = 1.0
+  # Upgraded Research-1 student adaptation & finetune gradient isolation defaults:
+  adapt_encoder_type: AdaptEncoderType = "tcn"
+  adapt_hidden_dims: tuple[int, ...] = (256, 128)
+  use_phys_head: bool = True
+  adapt_lr: float = 3e-4
+  adapt_min_lr: float = 3e-5
+  adapt_action_distill_coef: float = 2.0
+  adapt_phys_aux_coef: float = 1.0
+  adapt_mirror_coef: float = 1.0
+  finetune_encoder_mode: FinetuneEncoderMode = "detach"
+  finetune_phys_aux_coef: float = 0.5
+  finetune_phys_lr: float = 1e-4
 
 
 def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:
