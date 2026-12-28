@@ -30,6 +30,7 @@ from src.tasks.amp_loco.config.pt2_gait.pt2_base.constants import (
   PT2_AMP_BODY_NAMES,
   PT2_ANCHOR_NAME,
   PT2_FOOT_BODY_NAMES,
+  PT2_ROOT_NAME,
 )
 from src.tasks.amp_loco.config.pt2_gait.pt2_base.env_cfgs import (
   _observation_group_cfg,
@@ -285,7 +286,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "landing_impact": RewardTermCfg(func=landing_impact, weight=-0.5),
     "flat_touchdown": RewardTermCfg(
       func=amp_mdp.flat_touchdown,
-      weight=-1.0,
+      weight=-2.0,
       params={
         "sensor_name": "feet_ground_contact",
         "std": math.radians(15.0),
@@ -298,10 +299,11 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         ),
       },
     ),
+    "ankle_roll": RewardTermCfg(func=mdp.ankle_roll_l2, weight=-1.5),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
-      weight=-15.0,
-      params={"min_distance": 0.15, "min_lateral_distance": 0.15},
+      weight=-22.0,
+      params={"min_distance": 0.17, "min_lateral_distance": 0.18},
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,
@@ -311,10 +313,15 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "asset_cfg": SceneEntityCfg("robot", site_names=("left_foot", "right_foot")),
       },
     ),
-    # 2. Upright posture, balance, heading, and survival.
+    # 2. Upright posture, lateral roll damping (matching PT2_gait), heading, and survival.
     "balance": RewardTermCfg(func=mdp.balance_factor, weight=2.5),
     "base_orientation": RewardTermCfg(
-      func=mdp.base_orientation_l2, weight=-3.0, params={"roll_deadband_rad": 0.06}
+      func=mdp.base_orientation_l2, weight=-2.0, params={"roll_deadband_rad": 0.06}
+    ),
+    "base_roll": RewardTermCfg(
+      func=amp_mdp.torso_roll_l2,
+      weight=-5.0,
+      params={"asset_cfg": SceneEntityCfg("robot", body_names=(PT2_ROOT_NAME,))},
     ),
     "heading": RewardTermCfg(func=mdp.heading_tracking, weight=1.8),
     "survival": RewardTermCfg(func=env_mdp.is_alive, weight=2.0),
@@ -331,8 +338,13 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "arm_joint_vel_l2": RewardTermCfg(
       func=mdp.arm_joint_vel_l2, weight=-0.01, params={"unloaded_scale": 3.0}
     ),
-    # 4. Basic safety & smoothness.
-    "body_ang_vel": RewardTermCfg(func=_body_ang_vel_xy_l2, weight=-0.05),
+    # 4. Basic safety & smoothness (roll ang-vel damping matched to PT2_gait).
+    "body_ang_vel": RewardTermCfg(func=_body_ang_vel_xy_l2, weight=-0.20),
+    "base_roll_ang_vel": RewardTermCfg(
+      func=amp_mdp.torso_roll_ang_vel_l2,
+      weight=-0.30,
+      params={"asset_cfg": SceneEntityCfg("robot", body_names=(PT2_ROOT_NAME,))},
+    ),
     "lin_vel_z": RewardTermCfg(func=_lin_vel_z_l2, weight=-0.5),
     "dof_pos_limits": RewardTermCfg(func=amp_mdp.joint_pos_limits, weight=-1.0),
     "action_rate_l2": RewardTermCfg(func=amp_mdp.action_rate_l2, weight=-0.03),

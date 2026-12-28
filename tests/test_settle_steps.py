@@ -19,7 +19,7 @@ from src.tasks.settle.gait import (
   clock_free_gait_terms,
   step_metrics,
 )
-from src.tasks.settle.mdp import arm_joint_vel_l2, base_orientation_l2
+from src.tasks.settle.mdp import ankle_roll_l2, arm_joint_vel_l2, base_orientation_l2
 
 
 class TestStepQuality(unittest.TestCase):
@@ -203,6 +203,31 @@ class TestUpperBody(unittest.TestCase):
     cost = base_orientation_l2(SimpleNamespace(scene={"robot": robot}))
     extra = cost - g[:, :2].square().sum(-1)
     torch.testing.assert_close(extra, torch.tensor([0.0, 0.01, 0.01, 0.0]))
+
+  def test_ankle_roll_l2_and_roll_damping_cfg(self):
+    q_def = torch.zeros(2, len(PT2_JOINT_NAMES))
+    q = torch.zeros_like(q_def)
+    q[0, PT2_JOINT_NAMES.index("left_ankle_roll_joint")] = 0.10
+    q[1, PT2_JOINT_NAMES.index("right_ankle_roll_joint")] = -0.20
+    q[1, PT2_JOINT_NAMES.index("left_hip_pitch_joint")] = 0.50  # ignored
+    robot = SimpleNamespace(
+      joint_names=PT2_JOINT_NAMES,
+      data=SimpleNamespace(joint_pos=q, default_joint_pos=q_def),
+    )
+    cost = ankle_roll_l2(SimpleNamespace(device="cpu", scene={"robot": robot}))
+    torch.testing.assert_close(cost, torch.tensor([0.01, 0.04]))
+
+    cfg = pt2_settle_env_cfg()
+    self.assertAlmostEqual(cfg.rewards["base_roll"].weight, -5.0)
+    self.assertAlmostEqual(cfg.rewards["base_roll_ang_vel"].weight, -0.30)
+    self.assertAlmostEqual(cfg.rewards["body_ang_vel"].weight, -0.20)
+    self.assertAlmostEqual(cfg.rewards["ankle_roll"].weight, -1.5)
+    self.assertAlmostEqual(cfg.rewards["flat_touchdown"].weight, -2.0)
+    self.assertAlmostEqual(cfg.rewards["foot_distance"].weight, -22.0)
+    self.assertAlmostEqual(cfg.rewards["foot_distance"].params["min_distance"], 0.17)
+    self.assertAlmostEqual(
+      cfg.rewards["foot_distance"].params["min_lateral_distance"], 0.18
+    )
 
 
 class TestSettleAMP(unittest.TestCase):

@@ -282,6 +282,10 @@ _SHOULDER_PITCH_ROLL_JOINTS = (
   "right_shoulder_pitch_joint",
   "right_shoulder_roll_joint",
 )
+_ANKLE_ROLL_JOINTS = (
+  "left_ankle_roll_joint",
+  "right_ankle_roll_joint",
+)
 
 
 def _arm_state(env: ManagerBasedRlEnv) -> tuple[torch.Tensor, torch.Tensor]:
@@ -366,3 +370,18 @@ def arm_joint_vel_l2(
   ids, loaded = _arm_state(env)
   speed_sq = env.scene["robot"].data.joint_vel[:, ids].square().sum(-1)
   return (speed_sq * torch.where(loaded, 1.0, unloaded_scale)).sum(-1)
+
+
+def ankle_roll_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
+  """Penalize left/right ankle roll deviation directly (not diluted across 13 leg joints)."""
+  robot = env.scene["robot"]
+  ids = getattr(env, "_settle_ankle_roll_joint_ids", None)
+  if ids is None:
+    ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _ANKLE_ROLL_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    env._settle_ankle_roll_joint_ids = ids
+  q_err = robot.data.joint_pos[:, ids] - robot.data.default_joint_pos[:, ids]
+  return q_err.square().sum(dim=-1)

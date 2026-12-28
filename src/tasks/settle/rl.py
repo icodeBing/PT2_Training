@@ -1381,7 +1381,7 @@ class SettleRunner(OnPolicyRunner):
     stage_transfer: bool,
   ) -> None:
     pol = self.alg.settle_policy
-    if stage_transfer and self.stage == "adapt":
+    if stage_transfer and self.stage in ("teacher", "adapt"):
       # Reuse teacher actor/critic/teacher_encoder strictly; initialize fresh upgraded
       # adapt_encoder / phys_head when transferring from a legacy teacher checkpoint.
       target_sd = pol.state_dict()
