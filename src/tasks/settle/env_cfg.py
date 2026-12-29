@@ -122,6 +122,9 @@ def _settle_observations_cfg(play: bool) -> dict[str, ObservationGroupCfg]:
     "body_pos_b": body_term(amp_mdp.robot_body_pos_b, PT2_AMP_BODY_NAMES),
     "body_ori_b": body_term(amp_mdp.robot_body_ori_b, PT2_AMP_BODY_NAMES),
   }
+  for name in ("base_ang_vel", "projected_gravity", "joint_pos", "joint_vel"):
+    critic_terms[name].delay_min_lag = 0
+    critic_terms[name].delay_max_lag = 0
 
   amp_terms = {
     "body_pos_b": body_term(amp_mdp.robot_body_pos_b, PT2_LOWER_AMP_BODY_NAMES),

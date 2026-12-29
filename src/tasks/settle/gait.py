@@ -28,12 +28,26 @@ PT2_STD_STANDING = {r".*": 0.05}
 PT2_STD_WALKING = {
   r".*hip_pitch.*": 0.40,
   r".*hip_roll.*": 0.15,
-  r".*hip_yaw.*": 0.15,
+  r".*hip_yaw.*": 0.28,
   r".*knee.*": 0.45,
   r".*ankle_pitch.*": 0.20,
   r".*ankle_roll.*": 0.10,
   r".*waist_yaw.*": 0.35,
 }
+
+
+def yaw_turn_progress(
+  root_wz: torch.Tensor,
+  target_wz: torch.Tensor,
+  *,
+  min_rate: float = 0.15,
+  overspeed_start: float = 1.25,
+) -> torch.Tensor:
+  """Normalized turning progress in [0, 1] with decay above 1.25x target yaw rate."""
+  ratio = (root_wz * target_wz) / target_wz.square().clamp_min(min_rate**2)
+  ramp_up = ratio.clamp(0.0, 1.0)
+  overspeed = (ratio - overspeed_start).clamp_min(0.0)
+  return ramp_up * torch.exp(-2.0 * overspeed.square())
 
 
 def sole_kinematics(
@@ -592,9 +606,7 @@ class SwingClearanceReward:
     ).clamp(0.0, 1.0)
     target_wz = self.term.target_yaw_rate
     root_wz = self.term.robot.data.root_link_ang_vel_w[:, 2]
-    yaw_progress = ((root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)).clamp(
-      0.0, 1.0
-    )
+    yaw_progress = yaw_turn_progress(root_wz, target_wz)
     progress = torch.where(translating, fwd_progress, yaw_progress)
     reward = (lift_score * swing_gate * swinging.to(height.dtype)).sum(dim=-1) * progress
 
@@ -895,9 +907,7 @@ class ClockFreeGaitReward:
     ).clamp(0.0, 1.0)
     target_wz = self.term.target_yaw_rate
     root_wz = self.term.robot.data.root_link_ang_vel_w[:, 2]
-    yaw_progress = (
-      (root_wz * target_wz) / target_wz.square().clamp_min(0.15**2)
-    ).clamp(0.0, 1.0)
+    yaw_progress = yaw_turn_progress(root_wz, target_wz)
     progress = torch.where(translating, fwd_progress, yaw_progress)
 
     total, cadence_sym, double_support = clock_free_gait_terms(

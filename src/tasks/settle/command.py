@@ -124,7 +124,7 @@ class SettleCommandCfg(CommandTermCfg):
   max_turn_yaw_rate: float = 0.80
   backward_enter_deg: float = 125.0
   backward_exit_deg: float = 105.0
-  turn_stepping_radius: float = 0.15
+  turn_stepping_radius: float = 0.25
 
   def build(self, env: ManagerBasedRlEnv) -> SettleCommand:
     return SettleCommand(self, env)

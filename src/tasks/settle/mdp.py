@@ -61,6 +61,7 @@ def privileged_following(env: ManagerBasedRlEnv) -> torch.Tensor:
   term = settle(env)
   yaw = yaw_quat(term.robot.data.root_link_quat_w)
   load_b = quat_apply_inverse(yaw[:, None, :].expand(-1, 4, -1), term.load)
+  safe_scale = float(term.cfg.safe_range[1])
   return torch.cat(
     (
       term.command[:, :2],
@@ -70,6 +71,9 @@ def privileged_following(env: ManagerBasedRlEnv) -> torch.Tensor:
       term.mask.float(),
       term.ramp_factor[:, None],
       term.spring[:, None].float(),
+      term.safe / safe_scale,
+      term.target_yaw_rate[:, None],
+      term.rc_yaw_rate_active[:, None],
     ),
     dim=-1,
   )
@@ -175,9 +179,10 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
   # Strongly penalize forward velocity lunging (>10% above target speed) to eliminate
   # periodic 0.7-0.9 m/s forward surges followed by braking micro-steps.
   overshoot = (progress - 1.10).clamp(0.0, 2.0)
-  # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping.
+  # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping,
+  # while staying tight enough to prevent lateral translation drift.
   turning_in_place = (~moving) & (term.target_yaw_rate.abs() > 0.15)
-  rest_sigma = torch.where(turning_in_place, 0.08, 0.05)
+  rest_sigma = torch.where(turning_in_place, 0.06, 0.05)
   rest = 2.0 * torch.exp(-velocity.square().sum(dim=-1) / rest_sigma.square())
   logs = env.extras["log"]
   logs["Settle/moving_error_m_s"] = (err * moving).sum() / moving.sum().clamp_min(1)
@@ -212,6 +217,8 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
   logs = env.extras["log"]
   logs["Settle/heading_error_rad"] = err.mean()
   logs["Settle/yaw_rate_error_rad_s"] = wz_err.abs().mean()
+  if term.rc_active.any():
+    logs["Settle/rc_yaw_rate_error_rad_s"] = wz_err.abs()[term.rc_active].mean()
   if term.cfg.heading_mode == "fixed":
     return (
       2.0 * torch.exp(-term.heading_error.square() / 0.25**2)
@@ -220,15 +227,23 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
     )
 
   # Four-state adaptive heading reward:
-  # 1) Yaw-rate tracking with a 0.28 rad/s deadband on the quadratic penalty:
-  #    allows natural pelvic counter-yaw during fluid bipedal strides while still
-  #    crushing single-arm eccentric yaw spikes (>0.5 rad/s).
-  # 2) In auto-turn mode: bonus for aligning body forward to pull velocity.
-  # 3) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
-  excess_wz = (wz_err.abs() - 0.28).clamp_min(0.0)
-  rate_score = 2.0 * torch.exp(-wz_err.square() / 0.28**2) - 1.5 * excess_wz.square().clamp(
+  # 1) Auto-turn / rest: keep a 0.28 rad/s deadband on the quadratic penalty for
+  #    natural pelvic counter-yaw during fluid single-arm strides.
+  # 2) Active RC yaw command: tight tracking (0.06 rad/s deadband, 0.18 sigma,
+  #    2.5x scale) so turn-in-place never overshoots 2-3x and steer-while-pull
+  #    overcomes straight-line AMP inertia.
+  # 3) In auto-turn mode: bonus for aligning body forward to pull velocity.
+  # 4) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
+  excess_wz_auto = (wz_err.abs() - 0.28).clamp_min(0.0)
+  auto_rate_score = 2.0 * torch.exp(-wz_err.square() / 0.28**2) - 1.5 * excess_wz_auto.square().clamp(
     max=9.0
   )
+  excess_wz_rc = (wz_err.abs() - 0.06).clamp_min(0.0)
+  rc_rate_score = 2.5 * (
+    2.0 * torch.exp(-wz_err.square() / 0.18**2)
+    - 2.0 * excess_wz_rc.square().clamp(max=9.0)
+  )
+  rate_score = torch.where(term.rc_active, rc_rate_score, auto_rate_score)
   align_bonus = torch.exp(-term.pull_angle_error.square() / 0.35**2)
   hold_huber = torch.where(err < 1.0, err.square(), 2.0 * err - 1.0).clamp(max=3.0)
   hold_score = torch.exp(-term.heading_error.square() / 0.25**2) - hold_huber

@@ -18,6 +18,7 @@ from src.tasks.settle.gait import (
   StepQuality,
   clock_free_gait_terms,
   step_metrics,
+  yaw_turn_progress,
 )
 from src.tasks.settle.mdp import ankle_roll_l2, arm_joint_vel_l2, base_orientation_l2
 
@@ -158,6 +159,18 @@ class TestStepQuality(unittest.TestCase):
     self.assertAlmostEqual(env_cfg.rewards["swing_clearance"].weight, 5.5)
     self.assertAlmostEqual(env_cfg.rewards["step_quality"].weight, -8.0)
     self.assertAlmostEqual(PT2_STD_WALKING[r".*waist_yaw.*"], 0.35)
+    self.assertAlmostEqual(PT2_STD_WALKING[r".*hip_yaw.*"], 0.28)
+    self.assertAlmostEqual(cfg.turn_stepping_radius, 0.25)
+
+    # Verify yaw_turn_progress peaks at 1.0..1.25x and decays strongly on 2-3x overspeed.
+    tgt = torch.tensor([0.50, 0.50, 0.50, 0.50, -0.50])
+    act = torch.tensor([0.00, 0.50, 0.625, 1.50, -1.50])
+    prog = yaw_turn_progress(act, tgt)
+    self.assertAlmostEqual(prog[0].item(), 0.0, places=5)
+    self.assertAlmostEqual(prog[1].item(), 1.0, places=5)
+    self.assertAlmostEqual(prog[2].item(), 1.0, places=5)
+    self.assertLess(prog[3].item(), 0.05)
+    self.assertLess(prog[4].item(), 0.05)
 
   def test_short_and_long_costs_survive_zero_air_bonus(self):
     air = torch.tensor([[0.06, 0.0], [0.24, 0.0], [0.44, 0.0]])

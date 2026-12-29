@@ -108,11 +108,14 @@ def train_stage(
   rl_cfg.adapt_action_distill_coef = args.adapt_action_distill_coef
   rl_cfg.adapt_phys_aux_coef = 0.0 if args.no_phys_head else args.adapt_phys_aux_coef
   rl_cfg.adapt_mirror_coef = args.adapt_mirror_coef
+  rl_cfg.teacher_reg_lambda = args.teacher_reg_lambda
   rl_cfg.finetune_encoder_mode = args.finetune_encoder_mode
+  rl_cfg.finetune_latent_coef = args.finetune_latent_coef
   rl_cfg.finetune_phys_aux_coef = (
     0.0 if args.no_phys_head else args.finetune_phys_aux_coef
   )
   rl_cfg.finetune_phys_lr = args.finetune_phys_lr
+  rl_cfg.finetune_ema_tau = args.finetune_ema_tau
   if args.learning_rate is not None:
     rl_cfg.algorithm.learning_rate = args.learning_rate
   if args.desired_kl is not None:
@@ -255,10 +258,22 @@ def main() -> None:
     help="Weight of left-right action mirror consistency loss in adapt.",
   )
   parser.add_argument(
+    "--teacher-reg-lambda",
+    type=float,
+    default=0.05,
+    help="Target GentleHumanoid-style ROA regularization weight (0 -> lambda) in teacher stage.",
+  )
+  parser.add_argument(
     "--finetune-encoder-mode",
     choices=("detach", "freeze", "joint"),
     default="detach",
-    help="Finetune gradient isolation mode: detach (shield RL grad + phys aux), freeze, or joint.",
+    help="Finetune gradient isolation mode: detach (FACET EMA + teacher/phys anchor), freeze, or joint.",
+  )
+  parser.add_argument(
+    "--finetune-latent-coef",
+    type=float,
+    default=1.0,
+    help="Teacher latent anchor MSE(z_s, z_t) weight during detach-mode finetune.",
   )
   parser.add_argument(
     "--finetune-phys-aux-coef",
@@ -269,8 +284,14 @@ def main() -> None:
   parser.add_argument(
     "--finetune-phys-lr",
     type=float,
-    default=1e-4,
-    help="Separate encoder physics-refinement lr during detach-mode finetune.",
+    default=3e-5,
+    help="Separate post-PPO encoder distillation lr during detach-mode finetune.",
+  )
+  parser.add_argument(
+    "--finetune-ema-tau",
+    type=float,
+    default=0.04,
+    help="FACET-style EMA rate syncing adapt_encoder -> adapt_ema during detach-mode finetune.",
   )
   parser.add_argument("--learning-rate", type=float, help="Initial PPO learning rate.")
   parser.add_argument("--desired-kl", type=float, help="KL target for adaptive PPO.")

@@ -4,7 +4,8 @@ Reuses PT2's XML-calibrated joint mirror signs (note ``elbow_pitch_joint`` has
 sign -1.0 in ``pt2.xml``) and extends them with SETTLE-specific command terms:
 - Actor ``command`` = ``[safe/safe_scale, cos(heading_err), sin(heading_err)]``
 - Critic ``command`` = ``[cmd_xy (2), load_b (4x3), offset (4x3), hand_vel (4x3),
-  mask (4), ramp_factor (1), spring (1)]`` (44 dims per history frame)
+  mask (4), ramp_factor (1), spring (1), safe_norm (1), target_yaw_rate (1),
+  rc_yaw_rate_active (1)]`` (47 dims per history frame)
 """
 
 from __future__ import annotations
@@ -28,12 +29,17 @@ if TYPE_CHECKING:
 
 # PT2 SETTLE contact points: (0: left_wrist, 1: right_wrist, 2: left_upper_arm, 3: right_upper_arm).
 _POINT_SWAP_IDX = (1, 0, 3, 2)
-_PRIV_CMD_FRAME_DIM = 44
+_PRIV_CMD_FRAME_DIM = 47
 
 
 def _mirror_privileged_command(term: torch.Tensor) -> torch.Tensor:
-  """Mirror flattened history of ``mdp.privileged_following`` (44 dims/frame)."""
-  hist = _reshape_vectors(term, _PRIV_CMD_FRAME_DIM)  # (B, H, 44)
+  """Mirror flattened history of ``mdp.privileged_following`` (47 dims/frame; legacy 44 supported)."""
+  frame_dim = (
+    _PRIV_CMD_FRAME_DIM
+    if term.shape[-1] % _PRIV_CMD_FRAME_DIM == 0
+    else 44
+  )
+  hist = _reshape_vectors(term, frame_dim)  # (B, H, frame_dim)
   swap = torch.tensor(_POINT_SWAP_IDX, device=term.device, dtype=torch.long)
   vec_signs = term.new_tensor((1.0, -1.0, 1.0))
 
@@ -48,9 +54,13 @@ def _mirror_privileged_command(term: torch.Tensor) -> torch.Tensor:
     hist[..., 26:38].reshape(*hist.shape[:-1], 4, 3).index_select(-2, swap) * vec_signs
   ).reshape(*hist.shape[:-1], 12)
   mask = hist[..., 38:42].index_select(-1, swap)
-  scalars = hist[..., 42:44]  # ramp_factor, spring (reflection-invariant)
+  if frame_dim == _PRIV_CMD_FRAME_DIM:
+    # [ramp_factor (+1), spring (+1), safe_norm (+1), target_yaw_rate (-1), rc_yaw_rate_active (-1)]
+    tail = hist[..., 42:47] * term.new_tensor((1.0, 1.0, 1.0, -1.0, -1.0))
+  else:
+    tail = hist[..., 42:44]
 
-  mirrored = torch.cat((cmd_xy, load_b, offset, hand_vel, mask, scalars), dim=-1)
+  mirrored = torch.cat((cmd_xy, load_b, offset, hand_vel, mask, tail), dim=-1)
   return mirrored.reshape_as(term)
 
 
