@@ -14,13 +14,16 @@ from src.tasks.settle.amp import SettleAMPLoader, mirror_amp_frames
 from src.tasks.settle.command import SettleCommandCfg, follow_pull_yaw_rate
 from src.tasks.settle.env_cfg import PT2_LOWER_AMP_BODY_NAMES, pt2_settle_env_cfg
 from src.tasks.settle.gait import (
+  PT2_STD_TURNING,
   PT2_STD_WALKING,
   StepQuality,
   clock_free_gait_terms,
   step_metrics,
+  variable_posture_reward,
   yaw_turn_progress,
 )
 from src.tasks.settle.mdp import ankle_roll_l2, arm_joint_vel_l2, base_orientation_l2
+from src.tasks.settle.rl import pt2_settle_ppo_cfg
 
 
 class TestStepQuality(unittest.TestCase):
@@ -130,6 +133,23 @@ class TestStepQuality(unittest.TestCase):
     self.term.command[2, 0] = 0.0
     self.assertTrue((self.tick(1, height=0.01) == 0).all())
 
+  def test_backward_step_quality_enforces_lift_alternation_and_logs_group(self):
+    self.term.body_velocity[:] = torch.tensor([-0.3, 0.0])
+    self.term.command[:] = torch.tensor([-0.3, 0.0, 0.0])
+    self.term.backward_mode[:] = True
+    self.settle()
+    # Clean alternating backward steps (+0.15 m along -X, 45 mm peak) cost 0.
+    self.ankles[:, 0, 0] = -0.15
+    self.ankles[:, 1, 0] = 0.0
+    self.assertTrue((self.tick(0, height=0.045, length=-0.15) == 0).all())
+    first = self.env.extras["settle_steps"]
+    self.assertTrue((self.tick(1, height=0.045, length=-0.15) == 0).all())
+    stats = step_metrics(first + self.env.extras["settle_steps"])
+    self.assertEqual(stats["Steps/backward_pull/pairs"], 3.0)
+    self.assertEqual(stats["Steps/backward_pull/touchdowns"], 6.0)
+    # Stuck-phase limping: right foot repeats in front (+X, negative travel length) with low 10 mm lift.
+    self.assertTrue((self.tick(1, height=0.010, length=0.15) > 0.3).all())
+
   def test_long_single_stride_and_single_arm_yaw_gate(self):
     self.settle()
     # Mild eccentric single-arm yaw rate (0.35 rad/s) stays inside the gate.
@@ -157,10 +177,26 @@ class TestStepQuality(unittest.TestCase):
     )
     env_cfg = pt2_settle_env_cfg()
     self.assertAlmostEqual(env_cfg.rewards["swing_clearance"].weight, 5.5)
+    self.assertAlmostEqual(env_cfg.rewards["swing_clearance"].params["max_height_m"], 0.068)
     self.assertAlmostEqual(env_cfg.rewards["step_quality"].weight, -8.0)
-    self.assertAlmostEqual(PT2_STD_WALKING[r".*waist_yaw.*"], 0.35)
-    self.assertAlmostEqual(PT2_STD_WALKING[r".*hip_yaw.*"], 0.28)
+    self.assertAlmostEqual(PT2_STD_WALKING[r".*waist_yaw.*"], 0.22)
+    self.assertAlmostEqual(PT2_STD_WALKING[r".*hip_yaw.*"], 0.12)
+    self.assertAlmostEqual(PT2_STD_TURNING[r".*waist_yaw.*"], 0.32)
+    self.assertAlmostEqual(PT2_STD_TURNING[r".*hip_yaw.*"], 0.28)
     self.assertAlmostEqual(cfg.turn_stepping_radius, 0.25)
+
+    # Turn-aware posture reward stays tight on straight walking and relaxes on turning.
+    q_err = torch.tensor([[0.25], [0.25]])
+    r_turn = variable_posture_reward(
+      q_err,
+      torch.zeros_like(q_err),
+      torch.tensor([0.30, 0.30]),
+      torch.tensor([[0.05]]),
+      torch.tensor([[0.12]]),
+      std_turning=torch.tensor([[0.28]]),
+      target_yaw_rate=torch.tensor([0.0, 0.40]),
+    )
+    self.assertLess(r_turn[0].item(), r_turn[1].item())
 
     # Verify yaw_turn_progress peaks at 1.0..1.25x and decays strongly on 2-3x overspeed.
     tgt = torch.tensor([0.50, 0.50, 0.50, 0.50, -0.50])
@@ -187,7 +223,7 @@ class TestStepQuality(unittest.TestCase):
       symmetry_weight=0.0,
       air_time_weight=0.0,
     )
-    torch.testing.assert_close(reward * 0.02, torch.tensor([-0.15, 0.0, -0.15]))
+    torch.testing.assert_close(reward * 0.02, torch.tensor([-0.15, 0.0, -0.35]))
 
 
 class TestUpperBody(unittest.TestCase):
@@ -235,12 +271,22 @@ class TestUpperBody(unittest.TestCase):
     self.assertAlmostEqual(cfg.rewards["base_roll_ang_vel"].weight, -0.30)
     self.assertAlmostEqual(cfg.rewards["body_ang_vel"].weight, -0.20)
     self.assertAlmostEqual(cfg.rewards["ankle_roll"].weight, -1.5)
+    self.assertAlmostEqual(cfg.rewards["hip_roll_abduction"].weight, -6.0)
     self.assertAlmostEqual(cfg.rewards["flat_touchdown"].weight, -2.0)
     self.assertAlmostEqual(cfg.rewards["foot_distance"].weight, -22.0)
     self.assertAlmostEqual(cfg.rewards["foot_distance"].params["min_distance"], 0.17)
     self.assertAlmostEqual(
-      cfg.rewards["foot_distance"].params["min_lateral_distance"], 0.18
+      cfg.rewards["foot_distance"].params["min_lateral_distance"], 0.19
     )
+    self.assertAlmostEqual(
+      cfg.rewards["foot_distance"].params["max_lateral_distance"], 0.25
+    )
+    self.assertAlmostEqual(cfg.rewards["straight_foot_yaw"].weight, -1.5)
+    self.assertAlmostEqual(cfg.rewards["foot_contact_yaw_slip"].weight, -0.10)
+    self.assertAlmostEqual(cfg.rewards["arm_tracking"].weight, 2.2)
+    rl_cfg = pt2_settle_ppo_cfg("teacher")
+    self.assertAlmostEqual(rl_cfg.amp_reward_coef, 0.45)
+    self.assertAlmostEqual(rl_cfg.amp_task_reward_lerp, 0.70)
 
 
 class TestSettleAMP(unittest.TestCase):

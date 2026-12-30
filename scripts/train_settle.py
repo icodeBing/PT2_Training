@@ -260,7 +260,7 @@ def main() -> None:
   parser.add_argument(
     "--teacher-reg-lambda",
     type=float,
-    default=0.05,
+    default=0.12,
     help="Target GentleHumanoid-style ROA regularization weight (0 -> lambda) in teacher stage.",
   )
   parser.add_argument(

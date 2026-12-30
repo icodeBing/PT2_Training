@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING, cast
 
 import torch
 from mjlab.envs.mdp.actions import JointPositionAction, JointPositionActionCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
-from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, yaw_quat
 
 from src.assets.robots.pt2.pt2_constants import PT2_JOINT_NAMES
+from src.tasks.amp_loco.mdp.rewards import _reorder_contact_primaries
 from src.tasks.settle.command import SettleCommand
 
 if TYPE_CHECKING:
@@ -180,15 +182,21 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
   # periodic 0.7-0.9 m/s forward surges followed by braking micro-steps.
   overshoot = (progress - 1.10).clamp(0.0, 2.0)
   # Slightly relax XY rest kernel while turning in place so COM bobbing does not fight stepping,
-  # while staying tight enough to prevent lateral translation drift.
+  # while adding an explicit quadratic drift penalty above 0.06 m/s to suppress 0.3 m/s turn drift.
   turning_in_place = (~moving) & (term.target_yaw_rate.abs() > 0.15)
   rest_sigma = torch.where(turning_in_place, 0.06, 0.05)
   rest = 2.0 * torch.exp(-velocity.square().sum(dim=-1) / rest_sigma.square())
+  turn_drift_excess = (err - 0.06).clamp_min(0.0)
+  turn_drift_cost = turning_in_place.float() * 4.0 * turn_drift_excess.square().clamp(
+    max=2.0
+  )
   logs = env.extras["log"]
   logs["Settle/moving_error_m_s"] = (err * moving).sum() / moving.sum().clamp_min(1)
   logs["Settle/rest_speed_m_s"] = (velocity.norm(dim=-1) * ~moving).sum() / (
     ~moving
   ).sum().clamp_min(1)
+  if turning_in_place.any():
+    logs["Settle/turn_in_place_drift_m_s"] = err[turning_in_place].mean()
   yaw_rate = term.robot.data.root_link_ang_vel_w[:, 2]
   heading_ok = (
     ((yaw_rate - term.target_yaw_rate).abs() < 0.35)
@@ -204,7 +212,9 @@ def tracking_velocity(env: ManagerBasedRlEnv) -> torch.Tensor:
   logs["Settle/reference_speed_m_s"] = speed.mean()
   logs["Settle/planar_load_N"] = term.applied_load.sum(dim=1)[:, :2].norm(dim=-1).mean()
   return (
-    torch.where(moving, 6.0 * tracking - 2.0 * stall - 3.0 * overshoot, rest)
+    torch.where(
+      moving, 6.0 * tracking - 2.0 * stall - 3.0 * overshoot, rest - turn_drift_cost
+    )
     - contin_error
   )
 
@@ -227,17 +237,25 @@ def heading_tracking(env: ManagerBasedRlEnv) -> torch.Tensor:
     )
 
   # Four-state adaptive heading reward:
-  # 1) Auto-turn / rest: keep a 0.28 rad/s deadband on the quadratic penalty for
-  #    natural pelvic counter-yaw during fluid single-arm strides.
+  # 1a) Straight-aligned / holding: tighten wz deadband to 0.14 rad/s (sigma 0.22)
+  #     so forward/backward strides do not oscillate pelvis yaw +-1 rad/s.
+  # 1b) Active auto-turn alignment (|target_wz| > 0.15): keep 0.28 rad/s deadband
+  #     for fluid lateral-pull turning.
   # 2) Active RC yaw command: tight tracking (0.06 rad/s deadband, 0.18 sigma,
   #    2.5x scale) so turn-in-place never overshoots 2-3x and steer-while-pull
   #    overcomes straight-line AMP inertia.
   # 3) In auto-turn mode: bonus for aligning body forward to pull velocity.
   # 4) In hold modes (rest / rear backstep): smooth Huber lock to latched hold_heading.
-  excess_wz_auto = (wz_err.abs() - 0.28).clamp_min(0.0)
-  auto_rate_score = 2.0 * torch.exp(-wz_err.square() / 0.28**2) - 1.5 * excess_wz_auto.square().clamp(
+  auto_turning = term.turn_align_mode & (term.target_yaw_rate.abs() > 0.15)
+  excess_wz_turn = (wz_err.abs() - 0.28).clamp_min(0.0)
+  turn_rate_score = 2.0 * torch.exp(-wz_err.square() / 0.28**2) - 1.5 * excess_wz_turn.square().clamp(
     max=9.0
   )
+  excess_wz_straight = (wz_err.abs() - 0.14).clamp_min(0.0)
+  straight_rate_score = 2.0 * torch.exp(-wz_err.square() / 0.22**2) - 2.5 * excess_wz_straight.square().clamp(
+    max=9.0
+  )
+  auto_rate_score = torch.where(auto_turning, turn_rate_score, straight_rate_score)
   excess_wz_rc = (wz_err.abs() - 0.06).clamp_min(0.0)
   rc_rate_score = 2.5 * (
     2.0 * torch.exp(-wz_err.square() / 0.18**2)
@@ -300,6 +318,10 @@ _SHOULDER_PITCH_ROLL_JOINTS = (
 _ANKLE_ROLL_JOINTS = (
   "left_ankle_roll_joint",
   "right_ankle_roll_joint",
+)
+_HIP_ROLL_JOINTS = (
+  "left_hip_roll_joint",
+  "right_hip_roll_joint",
 )
 
 
@@ -400,3 +422,131 @@ def ankle_roll_l2(env: ManagerBasedRlEnv) -> torch.Tensor:
     env._settle_ankle_roll_joint_ids = ids
   q_err = robot.data.joint_pos[:, ids] - robot.data.default_joint_pos[:, ids]
   return q_err.square().sum(dim=-1)
+
+
+def hip_roll_abduction_l2(
+  env: ManagerBasedRlEnv,
+  deadband_rad: float = 0.10,
+  adduction_deadband_rad: float = 0.02,
+  adduction_scale: float = 2.0,
+) -> torch.Tensor:
+  """Asymmetric hip_roll penalty: cap outward splay (>5.7 deg) and inward pinching (>1.1 deg).
+
+  PT2 axis convention (axis="+x" on both hips):
+  - ``left_hip_roll_joint``: + is outward (abduction), - is inward (adduction).
+  - ``right_hip_roll_joint``: - is outward (abduction), + is inward (adduction).
+  Allowing +-0.10 rad outward preserves normal sway while capping A-frame turn
+  splay; tightening inward adduction to 0.02 rad prevents squeezing the legs
+  below PT2's native 19.8 cm hip width during straight walking.
+  """
+  robot = env.scene["robot"]
+  ids = getattr(env, "_settle_hip_roll_joint_ids", None)
+  if ids is None:
+    ids = torch.tensor(
+      [robot.joint_names.index(n) for n in _HIP_ROLL_JOINTS],
+      device=env.device,
+      dtype=torch.long,
+    )
+    env._settle_hip_roll_joint_ids = ids
+  q_err = robot.data.joint_pos[:, ids] - robot.data.default_joint_pos[:, ids]
+  outward_sign = q_err.new_tensor((1.0, -1.0))
+  outward = q_err * outward_sign
+  abd_excess = (outward.clamp_min(0.0) - deadband_rad).clamp_min(0.0)
+  add_excess = ((-outward).clamp_min(0.0) - adduction_deadband_rad).clamp_min(0.0)
+  return (abd_excess.square() + adduction_scale * add_excess.square()).sum(dim=-1)
+
+
+def straight_foot_yaw_penalty(
+  env: ManagerBasedRlEnv,
+  sensor_name: str = "feet_ground_contact",
+  deadband_rad: float = math.radians(4.0),
+  std_rad: float = math.radians(8.0),
+  stance_weight: float = 1.0,
+  swing_weight: float = 0.5,
+  min_speed_m_s: float = 0.10,
+  min_alignment_cos: float = 0.85,
+  max_yaw_rate_rad_s: float = 0.15,
+  foot_names: tuple[str, str] = ("left_ankle_roll_link", "right_ankle_roll_link"),
+  asset_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot",
+    body_names=("left_ankle_roll_link", "right_ankle_roll_link"),
+    preserve_order=True,
+  ),
+) -> torch.Tensor:
+  """Penalize symmetric toe-in/toe-out foot yaw wobble during straight locomotion.
+
+  Active only on non-turning straight walking (forward or backward) so RC turns
+  and auto-turn alignment remain unrestricted. Uses explicit primary reordering
+  for contact-sensor weighting so left/right phases never swap.
+  """
+  term = settle(env)
+  speed = term.body_velocity.norm(dim=-1)
+  straight = (
+    (speed > min_speed_m_s)
+    & (term.command[:, 0].abs() > min_alignment_cos * speed)
+    & (term.target_yaw_rate.abs() < max_yaw_rate_rad_s)
+    & (~term.rc_active)
+  )
+
+  robot = env.scene[asset_cfg.name]
+  body_ids = asset_cfg.body_ids
+  if isinstance(body_ids, slice):
+    body_ids = [robot.body_names.index(n) for n in foot_names]
+  foot_quat_w = robot.data.body_link_quat_w[:, body_ids]
+  num_envs, num_feet = foot_quat_w.shape[:2]
+  local_x = torch.zeros_like(foot_quat_w[..., :3])
+  local_x[..., 0] = 1.0
+  foot_x_w = quat_apply(
+    foot_quat_w.reshape(-1, 4), local_x.reshape(-1, 3)
+  ).reshape(num_envs, num_feet, 3)
+  root_yaw_w = yaw_quat(robot.data.root_link_quat_w)[:, None, :].expand(-1, num_feet, -1)
+  foot_x_b = quat_apply_inverse(
+    root_yaw_w.reshape(-1, 4), foot_x_w.reshape(-1, 3)
+  ).reshape(num_envs, num_feet, 3)
+  foot_yaw_b = torch.atan2(foot_x_b[..., 1], foot_x_b[..., 0])
+
+  violation = (foot_yaw_b.abs() - deadband_rad).clamp_min(0.0)
+  per_foot = 1.0 - torch.exp(-violation.square() / max(std_rad, 1e-4) ** 2)
+
+  sensor = env.scene[sensor_name]
+  in_contact = _reorder_contact_primaries(
+    (sensor.data.found > 0).float(), sensor, foot_names
+  )
+  phase_weight = swing_weight + (stance_weight - swing_weight) * in_contact
+  penalty = (per_foot * phase_weight).sum(dim=-1) * straight.float()
+
+  if hasattr(env, "extras") and isinstance(env.extras.get("log"), dict) and straight.any():
+    env.extras["log"]["Settle/straight_foot_yaw_deg"] = (
+      foot_yaw_b.abs()[straight].mean() * (180.0 / math.pi)
+    )
+  return penalty
+
+
+def foot_contact_yaw_slip(
+  env: ManagerBasedRlEnv,
+  sensor_name: str = "feet_ground_contact",
+  contact_force_threshold: float = 1.0,
+  velocity_deadband: float = 0.05,
+  foot_names: tuple[str, str] = ("left_ankle_roll_link", "right_ankle_roll_link"),
+  asset_cfg: SceneEntityCfg = SceneEntityCfg(
+    "robot",
+    body_names=("left_ankle_roll_link", "right_ankle_roll_link"),
+    preserve_order=True,
+  ),
+) -> torch.Tensor:
+  """Order-safe ground-contact yaw-slip penalty (reorders sensor primaries to foot_names)."""
+  robot = env.scene[asset_cfg.name]
+  sensor = env.scene[sensor_name]
+  body_ids = asset_cfg.body_ids
+  if isinstance(body_ids, slice):
+    body_ids = [robot.body_names.index(n) for n in foot_names]
+  if sensor.data.force_history is not None:
+    contact_force = torch.linalg.vector_norm(sensor.data.force_history, dim=-1).amax(dim=2)
+  else:
+    contact_force = torch.linalg.vector_norm(sensor.data.force, dim=-1)
+  contact = _reorder_contact_primaries(
+    (contact_force > contact_force_threshold).float(), sensor, foot_names
+  )
+  yaw_rate = robot.data.body_link_ang_vel_w[:, body_ids, 2]
+  excess = (yaw_rate.abs() - velocity_deadband).clamp_min(0.0)
+  return (excess.square() * contact).sum(dim=-1)

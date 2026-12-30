@@ -516,7 +516,7 @@ class SettlePPO(PPO):
     adapt_action_distill_coef: float = 2.0,
     adapt_phys_aux_coef: float = 1.0,
     adapt_mirror_coef: float = 1.0,
-    teacher_reg_lambda: float = 0.05,
+    teacher_reg_lambda: float = 0.12,
     teacher_reg_warmup_iters: int = 4_000,
     finetune_encoder_mode: FinetuneEncoderMode = "detach",
     finetune_latent_coef: float = 1.0,
@@ -1018,6 +1018,15 @@ class SettlePPO(PPO):
           with torch.no_grad():
             target = self.settle_policy.teacher_latent(critic_obs_batch)
           loss_latent = nn.functional.mse_loss(pred, target)
+          # Preserve strict left-right equivariance of the TCN encoder during finetune.
+          if self.mirror_helper is not None and self.mirror_loss_coef > 0.0:
+            m_obs, m_critic = self.mirror_helper.mirror_obs(obs_batch, critic_obs_batch)
+            with torch.no_grad():
+              target_m = self.settle_policy.teacher_latent(m_critic)
+            pred_m = self.settle_policy.student_latent(m_obs, use_ema=False)
+            loss_latent = 0.5 * loss_latent + 0.5 * nn.functional.mse_loss(
+              pred_m, target_m
+            )
           total_loss = self.finetune_latent_coef * loss_latent
           latent_sum += loss_latent.item()
           latent_batches += 1
@@ -1415,7 +1424,7 @@ class SettleRunner(OnPolicyRunner):
       adapt_action_distill_coef=float(train_cfg.get("adapt_action_distill_coef", 2.0)),
       adapt_phys_aux_coef=float(train_cfg.get("adapt_phys_aux_coef", 1.0)),
       adapt_mirror_coef=adapt_mirror_coef,
-      teacher_reg_lambda=float(train_cfg.get("teacher_reg_lambda", 0.05)),
+      teacher_reg_lambda=float(train_cfg.get("teacher_reg_lambda", 0.12)),
       teacher_reg_warmup_iters=max(int(train_cfg.get("max_iterations", 8_000)) // 2, 1),
       finetune_encoder_mode=train_cfg.get("finetune_encoder_mode", "detach"),
       finetune_latent_coef=float(train_cfg.get("finetune_latent_coef", 1.0)),
@@ -1839,12 +1848,12 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   amp_motion_files: str = PT2_SETTLE_MOTION_DIR
   amp_body_names: tuple[str, ...] = PT2_LOWER_AMP_BODY_NAMES
   amp_anchor_name: str = PT2_ANCHOR_NAME
-  amp_reward_coef: float = 1.0
-  amp_task_reward_lerp: float = 0.55
+  amp_reward_coef: float = 0.45
+  amp_task_reward_lerp: float = 0.70
   amp_expert_mirror_probability: float = 0.5
   amp_discr_hidden_dims: tuple[int, ...] = (512, 256)
   amp_replay_buffer_size: int = 100_000
-  mirror_loss_coef: float = 1.0
+  mirror_loss_coef: float = 1.5
   # Upgraded Research-1 student adaptation & FACET-style finetune gradient isolation defaults:
   adapt_encoder_type: AdaptEncoderType = "tcn"
   adapt_hidden_dims: tuple[int, ...] = (256, 128)
@@ -1854,7 +1863,7 @@ class SettleRunnerCfg(RslRlOnPolicyRunnerCfg):
   adapt_action_distill_coef: float = 2.0
   adapt_phys_aux_coef: float = 1.0
   adapt_mirror_coef: float = 1.0
-  teacher_reg_lambda: float = 0.05
+  teacher_reg_lambda: float = 0.12
   finetune_encoder_mode: FinetuneEncoderMode = "detach"
   finetune_latent_coef: float = 1.0
   finetune_phys_aux_coef: float = 0.5
@@ -1907,8 +1916,8 @@ def pt2_settle_ppo_cfg(stage: Stage) -> SettleRunnerCfg:
     amp_motion_files=PT2_SETTLE_MOTION_DIR,
     amp_body_names=PT2_LOWER_AMP_BODY_NAMES,
     amp_anchor_name=PT2_ANCHOR_NAME,
-    amp_reward_coef=1.0,
-    amp_task_reward_lerp=0.55,
+    amp_reward_coef=0.45,
+    amp_task_reward_lerp=0.70,
     amp_discr_hidden_dims=(512, 256),
     amp_replay_buffer_size=100_000,
   )

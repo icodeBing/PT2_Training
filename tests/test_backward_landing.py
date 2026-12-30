@@ -91,3 +91,12 @@ class TestBackwardLanding(unittest.TestCase):
     gate, _, _ = self.step()
     # Landed left foot on env 0 is locked out (0), opposite foot & env 1 stay open (1).
     torch.testing.assert_close(gate, torch.tensor([[0.0, 1.0], [1.0, 1.0]]))
+
+  def test_light_toe_graze_below_ten_percent_bw_does_not_lock_swing(self):
+    self.phase = None
+    self.swing()
+    # 10 N is < 10% of 200 N body weight -> should not falsely lock out swing clearance.
+    self.force[0, 0, 0] = 10.0
+    gate, rebound, _ = self.step()
+    torch.testing.assert_close(gate, torch.ones(2, 2))
+    self.assertEqual(rebound.sum().item(), 0.0)

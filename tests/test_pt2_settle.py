@@ -16,7 +16,11 @@ from src.tasks.settle.gait import (
 )
 from src.tasks.settle.mdp import (
   arm_nullspace_regularization,
+  foot_contact_yaw_slip,
   heading_tracking,
+  hip_roll_abduction_l2,
+  straight_foot_yaw_penalty,
+  tracking_velocity,
   unloaded_arm_posture,
 )
 from src.tasks.settle.rl import (
@@ -280,15 +284,17 @@ class TestPt2Settle(unittest.TestCase):
     # Env 1: yaw=0, long forward stride (dX=0.25m) but narrow catwalk (dY=0.12m) -> penalized
     # Env 2: yaw=+90deg, same narrow catwalk rotated into world frame -> same penalty
     # Env 3: yaw=0, crossed feet (dY=-0.04m) -> penalized more than Env 1
+    # Env 4: yaw=0, splayed A-frame stance (dY=0.32m > max_lateral_distance=0.24m) -> penalized
     q0 = [1.0, 0.0, 0.0, 0.0]
     q90 = [math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4)]
-    root_quat = torch.tensor([q0, q0, q90, q0], dtype=torch.float32)
+    root_quat = torch.tensor([q0, q0, q90, q0, q0], dtype=torch.float32)
     foot_pos = torch.tensor(
       [
         [[0.10, 0.099, 0.05], [-0.10, -0.099, 0.05]],
         [[0.25, 0.060, 0.05], [0.00, -0.060, 0.05]],
         [[-0.060, 0.25, 0.05], [0.060, 0.00, 0.05]],
         [[0.10, -0.020, 0.05], [0.00, 0.020, 0.05]],
+        [[0.00, 0.160, 0.05], [0.00, -0.160, 0.05]],
       ],
       dtype=torch.float32,
     )
@@ -299,24 +305,97 @@ class TestPt2Settle(unittest.TestCase):
       ),
     )
     term = types.SimpleNamespace(
-      effective_stepping_speed=lambda: torch.tensor([0.0, 0.25, 0.25, 0.25])
+      effective_stepping_speed=lambda: torch.tensor([0.0, 0.25, 0.25, 0.25, 0.15]),
+      body_velocity=torch.tensor(
+        [[0.0, 0.0], [0.25, 0.0], [0.25, 0.0], [0.25, 0.0], [0.0, 0.0]]
+      ),
+      command=torch.tensor(
+        [[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.25, 0.0, 0.0], [0.25, 0.0, 0.0], [0.0, 0.0, 0.5]]
+      ),
+      target_yaw_rate=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.5]),
     )
     env = types.SimpleNamespace(
       scene={"robot": robot},
       extras={"log": {}},
       command_manager=types.SimpleNamespace(get_term=lambda _name: term),
     )
-    cost = foot_distance_penalty(env, min_distance=0.17, min_lateral_distance=0.18)
+    cost = foot_distance_penalty(
+      env,
+      min_distance=0.17,
+      min_lateral_distance=0.19,
+      max_lateral_distance=0.25,
+      lateral_quad_scale=0.03,
+      quad_weight=0.15,
+    )
     self.assertAlmostEqual(cost[0].item(), 0.0, places=6)
-    self.assertAlmostEqual(cost[1].item(), 0.06, places=5)
-    self.assertAlmostEqual(cost[2].item(), 0.06, places=5)
+    # dY=0.12 -> deficit=0.07 -> quad=(0.07/0.03)^2 clamped to 4.0 -> 0.07 + 0.15*4.0 = 0.67
+    self.assertAlmostEqual(cost[1].item(), 0.67, places=5)
+    self.assertAlmostEqual(cost[2].item(), 0.67, places=5)
     self.assertGreater(cost[3].item(), cost[1].item())
+    # dY=0.32 -> excess=0.07 -> 0.07 + 0.15*4.0 = 0.67
+    self.assertAlmostEqual(cost[4].item(), 0.67, places=5)
     self.assertIn("Settle/foot_lateral_gap_m", env.extras["log"])
     self.assertIn("Settle/moving_foot_lateral_gap_m", env.extras["log"])
-    self.assertLess(
-      env.extras["log"]["Settle/moving_foot_lateral_gap_m"].item(),
-      env.extras["log"]["Settle/foot_lateral_gap_m"].item(),
+    self.assertIn("Settle/forward_foot_lateral_gap_m", env.extras["log"])
+    self.assertIn("Settle/forward_foot_narrow_17cm_frac", env.extras["log"])
+
+  def test_hip_roll_abduction_l2_and_turn_in_place_drift(self):
+    q_def = torch.zeros(4, len(PT2_JOINT_NAMES))
+    q = torch.zeros_like(q_def)
+    idx = {name: i for i, name in enumerate(PT2_JOINT_NAMES)}
+    # Env 0: outward abduction inside 0.10 rad deadband -> 0 cost
+    q[0, idx["left_hip_roll_joint"]] = 0.08
+    q[0, idx["right_hip_roll_joint"]] = -0.09
+    # Env 1: splayed legs (+0.30 / -0.30 rad -> excess 0.20 each -> 0.08)
+    q[1, idx["left_hip_roll_joint"]] = 0.30
+    q[1, idx["right_hip_roll_joint"]] = -0.30
+    # Env 2: hip_pitch ignored -> 0 cost
+    q[2, idx["left_hip_pitch_joint"]] = 0.60
+    # Env 3: inward adduction (-0.07 left, +0.07 right -> excess 0.05 each * 2.0 scale = 0.01)
+    q[3, idx["left_hip_roll_joint"]] = -0.07
+    q[3, idx["right_hip_roll_joint"]] = 0.07
+    robot_hr = types.SimpleNamespace(
+      joint_names=list(PT2_JOINT_NAMES),
+      data=types.SimpleNamespace(joint_pos=q, default_joint_pos=q_def),
     )
+    hr_cost = hip_roll_abduction_l2(
+      types.SimpleNamespace(device="cpu", scene={"robot": robot_hr}),
+      deadband_rad=0.10,
+      adduction_deadband_rad=0.02,
+      adduction_scale=2.0,
+    )
+    self.assertAlmostEqual(hr_cost[0].item(), 0.0, places=6)
+    self.assertAlmostEqual(hr_cost[1].item(), 0.08, places=5)
+    self.assertAlmostEqual(hr_cost[2].item(), 0.0, places=6)
+    self.assertAlmostEqual(hr_cost[3].item(), 0.01, places=5)
+
+    # Pure turn-in-place drift penalty: 0.30 m/s drift should score much worse than 0.03 m/s.
+    robot_vel = types.SimpleNamespace(
+      data=types.SimpleNamespace(
+        root_link_lin_vel_w=torch.tensor([[0.03, 0.0, 0.0], [0.30, 0.0, 0.0]]),
+        root_link_ang_vel_w=torch.tensor([[0.0, 0.0, 0.50], [0.0, 0.0, 0.50]]),
+        root_link_pos_w=torch.tensor([[0.0, 0.0, 0.5], [0.0, 0.0, 0.5]]),
+        default_root_state=torch.tensor([[0.0, 0.0, 0.5], [0.0, 0.0, 0.5]]),
+        projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]]),
+      )
+    )
+    term = types.SimpleNamespace(
+      cfg=types.SimpleNamespace(heading_mode="follow_pull"),
+      robot=robot_vel,
+      body_velocity=torch.zeros(2, 2),
+      target_yaw_rate=torch.tensor([0.50, 0.50]),
+      heading_error=torch.zeros(2),
+      follow_force=torch.zeros(2, 2),
+      applied_load=torch.zeros(2, 4, 3),
+    )
+    env = types.SimpleNamespace(
+      scene={"robot": robot_vel},
+      command_manager=types.SimpleNamespace(get_term=lambda _name: term),
+      extras={"log": {}},
+    )
+    rew = tracking_velocity(env)
+    self.assertIn("Settle/turn_in_place_drift_m_s", env.extras["log"])
+    self.assertGreater(rew[0].item() - rew[1].item(), 2.5)
 
   def test_env_cfg_has_no_gait_phase_leakage(self):
     cfg = pt2_settle_env_cfg(play=False)
@@ -717,21 +796,28 @@ class TestPt2Settle(unittest.TestCase):
     # Env 0: rc_active, exact tracking (wz = +0.50)
     # Env 1: rc_active, ignoring RC (wz = 0.00)
     # Env 2: rc_active, 3x overspeed (wz = +1.50)
-    # Env 3: auto-turn (rc_active=False), mild 0.20 rad/s error inside 0.28 deadband
+    # Env 3: straight aligned (target_wz=0), mild 0.12 rad/s inside 0.14 deadband
+    # Env 4: straight aligned (target_wz=0), 0.50 rad/s pelvic yaw wobble -> penalized
     term = types.SimpleNamespace(
       cfg=types.SimpleNamespace(heading_mode="follow_pull"),
       robot=types.SimpleNamespace(
         data=types.SimpleNamespace(
           root_link_ang_vel_w=torch.tensor(
-            [[0.0, 0.0, 0.50], [0.0, 0.0, 0.0], [0.0, 0.0, 1.50], [0.0, 0.0, 0.20]]
+            [
+              [0.0, 0.0, 0.50],
+              [0.0, 0.0, 0.0],
+              [0.0, 0.0, 1.50],
+              [0.0, 0.0, 0.12],
+              [0.0, 0.0, 0.50],
+            ]
           )
         )
       ),
-      heading_error=torch.zeros(4),
-      target_yaw_rate=torch.tensor([0.50, 0.50, 0.50, 0.0]),
-      pull_angle_error=torch.zeros(4),
-      rc_active=torch.tensor([True, True, True, False]),
-      turn_align_mode=torch.tensor([False, False, False, True]),
+      heading_error=torch.zeros(5),
+      target_yaw_rate=torch.tensor([0.50, 0.50, 0.50, 0.0, 0.0]),
+      pull_angle_error=torch.zeros(5),
+      rc_active=torch.tensor([True, True, True, False, False]),
+      turn_align_mode=torch.tensor([False, False, False, True, True]),
     )
     env = types.SimpleNamespace(
       command_manager=types.SimpleNamespace(get_term=lambda _name: term),
@@ -742,7 +828,89 @@ class TestPt2Settle(unittest.TestCase):
     self.assertGreater(rew[0].item(), 4.9)
     self.assertLess(rew[1].item(), -0.5)
     self.assertLess(rew[2].item(), -4.0)
-    self.assertGreater(rew[3].item(), 2.0)
+    self.assertGreater(rew[3].item(), 2.4)
+    self.assertLess(rew[4].item(), 0.8)
+
+  def test_straight_foot_yaw_and_contact_yaw_slip_reorder_primaries(self):
+    import math
+    from mjlab.managers.scene_entity_config import SceneEntityCfg
+
+    def z_quat(deg: float) -> list[float]:
+      rad = math.radians(deg)
+      return [math.cos(0.5 * rad), 0.0, 0.0, math.sin(0.5 * rad)]
+
+    # Env 0: straight walk, both feet within 4 deg deadband -> 0 penalty
+    # Env 1: straight walk, left foot twisted +16 deg IN STANCE, right foot 0 deg
+    # Env 2: straight walk, left foot twisted -16 deg IN SWING, right foot 0 deg (lower swing_weight)
+    # Env 3: turning (target_yaw_rate=0.40), left foot +16 deg -> gated off (0 penalty)
+    root_q = torch.tensor([z_quat(0.0)] * 4, dtype=torch.float32)
+    foot_q = torch.tensor(
+      [
+        [z_quat(3.0), z_quat(-3.0)],
+        [z_quat(16.0), z_quat(0.0)],
+        [z_quat(-16.0), z_quat(0.0)],
+        [z_quat(16.0), z_quat(0.0)],
+      ],
+      dtype=torch.float32,
+    )
+    # Sensor primaries intentionally REVERSED (right, left) matching pt2.xml model order!
+    sensor = types.SimpleNamespace(
+      primary_names=("right_ankle_roll_link", "left_ankle_roll_link"),
+      data=types.SimpleNamespace(
+        # Env 1: left in stance (col 1 = 1), right in swing (col 0 = 0)
+        # Env 2: left in swing (col 1 = 0), right in stance (col 0 = 1)
+        found=torch.tensor([[1, 1], [0, 1], [1, 0], [1, 1]]),
+        force_history=torch.tensor(
+          [
+            [[[0, 0, 50.0]], [[0, 0, 50.0]]],
+            [[[0, 0, 0.0]], [[0, 0, 50.0]]],
+            [[[0, 0, 50.0]], [[0, 0, 0.0]]],
+            [[[0, 0, 50.0]], [[0, 0, 50.0]]],
+          ],
+          dtype=torch.float32,
+        ),
+        force=None,
+      ),
+    )
+    ang_vel = torch.zeros(4, 2, 3)
+    # Left foot (body_id 0) spins 1.05 rad/s in Env 1 (stance) and Env 2 (swing).
+    ang_vel[1, 0, 2] = 1.05
+    ang_vel[2, 0, 2] = 1.05
+    robot = types.SimpleNamespace(
+      body_names=list(FEET),
+      data=types.SimpleNamespace(
+        body_link_quat_w=foot_q,
+        root_link_quat_w=root_q,
+        body_link_ang_vel_w=ang_vel,
+      ),
+    )
+    term = types.SimpleNamespace(
+      body_velocity=torch.tensor([[0.3, 0.0]] * 4),
+      command=torch.tensor([[0.3, 0.0, 0.0]] * 4),
+      target_yaw_rate=torch.tensor([0.0, 0.0, 0.0, 0.40]),
+      rc_active=torch.zeros(4, dtype=torch.bool),
+    )
+    env = types.SimpleNamespace(
+      scene={"robot": robot, "feet_ground_contact": sensor},
+      command_manager=types.SimpleNamespace(get_term=lambda _name: term),
+      extras={"log": {}},
+    )
+    asset_cfg = SceneEntityCfg("robot", body_names=FEET, preserve_order=True)
+    asset_cfg.body_ids = [0, 1]
+
+    yaw_cost = straight_foot_yaw_penalty(env, asset_cfg=asset_cfg)
+    self.assertAlmostEqual(yaw_cost[0].item(), 0.0, places=6)
+    self.assertGreater(yaw_cost[1].item(), 0.8)
+    # Env 2 has identical 16 deg deviation in swing -> exactly half of Env 1 stance cost!
+    self.assertAlmostEqual(yaw_cost[2].item(), 0.5 * yaw_cost[1].item(), places=5)
+    self.assertAlmostEqual(yaw_cost[3].item(), 0.0, places=6)
+    self.assertIn("Settle/straight_foot_yaw_deg", env.extras["log"])
+
+    slip_cost = foot_contact_yaw_slip(env, asset_cfg=asset_cfg)
+    # Env 1: left is spinning AND in stance -> (1.05 - 0.05)^2 = 1.0
+    # Env 2: left is spinning BUT in swing -> 0.0 (proves reversed primary order handled!)
+    self.assertAlmostEqual(slip_cost[1].item(), 1.0, places=5)
+    self.assertAlmostEqual(slip_cost[2].item(), 0.0, places=6)
 
   def test_warm_start_critic_44_to_47_zero_pad_is_exact(self):
     from rsl_rl.modules import EmpiricalNormalization

@@ -379,7 +379,7 @@ class SettleCommand(CommandTerm):
       torch.where(
         regime < 0.35,
         safe * self._uniform((n, 1), (0.9, 1.1)),
-        safe + curriculum * self._uniform((n, 1), (2.0, 10.0)),
+        safe + curriculum * self._uniform((n, 1), (2.0, 12.0)),
       ),
     )
     random_azimuth = self._uniform((n, 1), (-math.pi, math.pi))

@@ -25,14 +25,21 @@ SOLE_GEOMS = tuple(
 # joints unconstrained for upper-body compliance.
 PT2_LOWER_JOINT_PATTERN = r".*(waist|hip|knee|ankle).*"
 PT2_STD_STANDING = {r".*": 0.05}
+# Straight walking keeps hip_yaw (0.12) and waist_yaw (0.22) tight to prevent
+# left-right leg whipping, while turning smoothly relaxes them to PT2_STD_TURNING.
 PT2_STD_WALKING = {
   r".*hip_pitch.*": 0.40,
   r".*hip_roll.*": 0.15,
-  r".*hip_yaw.*": 0.28,
+  r".*hip_yaw.*": 0.12,
   r".*knee.*": 0.45,
   r".*ankle_pitch.*": 0.20,
   r".*ankle_roll.*": 0.10,
-  r".*waist_yaw.*": 0.35,
+  r".*waist_yaw.*": 0.22,
+}
+PT2_STD_TURNING = {
+  **PT2_STD_WALKING,
+  r".*hip_yaw.*": 0.28,
+  r".*waist_yaw.*": 0.32,
 }
 
 
@@ -159,9 +166,18 @@ def variable_posture_reward(
   std_standing: torch.Tensor,
   std_walking: torch.Tensor,
   walking_threshold: float = 0.05,
+  std_turning: torch.Tensor | None = None,
+  target_yaw_rate: torch.Tensor | None = None,
 ) -> torch.Tensor:
   walking = (target_speed >= walking_threshold).to(joint_pos.dtype).reshape(-1, 1)
-  std = std_standing * (1.0 - walking) + std_walking * walking
+  if std_turning is not None and target_yaw_rate is not None:
+    turning = ((target_yaw_rate.abs() - 0.10) / 0.10).clamp(0.0, 1.0).to(
+      joint_pos.dtype
+    ).reshape(-1, 1)
+    std_move = std_walking * (1.0 - turning) + std_turning * turning
+  else:
+    std_move = std_walking
+  std = std_standing * (1.0 - walking) + std_move * walking
   err_sq = (joint_pos - default_pos).square()
   return torch.exp(-(err_sq / std.square()).mean(dim=-1))
 
@@ -174,6 +190,7 @@ class LowerBodyVariablePosture:
     self.term = cast(SettleCommand, env.command_manager.get_term("twist"))
     robot = env.scene["robot"]
     ids, walk_stds = resolve_joint_stds(robot.joint_names, PT2_STD_WALKING)
+    _, turn_stds = resolve_joint_stds(robot.joint_names, PT2_STD_TURNING)
     _, stand_stds = resolve_joint_stds(robot.joint_names, PT2_STD_STANDING)
     self.joint_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
     self.std_standing = torch.tensor(
@@ -181,6 +198,9 @@ class LowerBodyVariablePosture:
     ).unsqueeze(0)
     self.std_walking = torch.tensor(
       walk_stds, device=env.device, dtype=torch.float32
+    ).unsqueeze(0)
+    self.std_turning = torch.tensor(
+      turn_stds, device=env.device, dtype=torch.float32
     ).unsqueeze(0)
 
   def __call__(
@@ -195,6 +215,8 @@ class LowerBodyVariablePosture:
       self.std_standing,
       self.std_walking,
       walking_threshold,
+      std_turning=self.std_turning,
+      target_yaw_rate=self.term.target_yaw_rate,
     )
 
 
@@ -411,15 +433,20 @@ def feet_mode_symmetry(
 def foot_distance_penalty(
   env: ManagerBasedRlEnv,
   min_distance: float = 0.17,
-  min_lateral_distance: float = 0.18,
+  min_lateral_distance: float = 0.19,
+  max_lateral_distance: float = 0.25,
+  lateral_quad_scale: float = 0.03,
+  quad_weight: float = 0.15,
   moving_threshold: float = 0.05,
 ) -> torch.Tensor:
-  """Penalize narrow foot spacing in both XY distance and body-frame lateral gap.
+  """Keep foot spacing inside a hip-width corridor [min_lateral, max_lateral].
 
-  PT2 hip width is 0.198 m and each foot sole is ~0.10 m wide, so a lateral
-  gap below 0.18 m leaves less than ~8 cm inner clearance between shoes.
-  Using signed body-frame lateral gap (y_left - y_right) prevents catwalk /
-  scissor stepping even during long strides where XY distance exceeds min_distance.
+  PT2 hip width is 0.198 m and each foot sole is ~0.10 m wide:
+  - Below 0.19 m causes catwalk / scissor stepping and inner-shoe grazing.
+    Combining linear L1 with a normalized quadratic term ((deficit / 0.03)^2)
+    delivers enough gradient at 15-16 cm to prevent inward hip-roll adduction.
+  - Above 0.25 m produces an A-frame straddle ("splayed legs") during pure
+    turn-in-place pivoting where no forward stride naturally constrains stance width.
   """
   robot = env.scene["robot"]
   foot_ids = [robot.body_names.index(name) for name in FEET]
@@ -430,17 +457,43 @@ def foot_distance_penalty(
   lateral_gap = rel_b[:, 1]
   euclid_deficit = (min_distance - euclid_dist).clamp_min(0.0)
   lateral_deficit = (min_lateral_distance - lateral_gap).clamp_min(0.0)
+  lateral_excess = (lateral_gap - max_lateral_distance).clamp_min(0.0)
+  quad_scale = max(float(lateral_quad_scale), 1e-3)
+  deficit_quad = (lateral_deficit / quad_scale).square().clamp(max=4.0)
+  excess_quad = (lateral_excess / quad_scale).square().clamp(max=4.0)
   if hasattr(env, "extras") and isinstance(env.extras.get("log"), dict):
-    env.extras["log"]["Settle/foot_lateral_gap_m"] = lateral_gap.mean()
+    logs = env.extras["log"]
+    logs["Settle/foot_lateral_gap_m"] = lateral_gap.mean()
     cmd_mgr = getattr(env, "command_manager", None)
     if cmd_mgr is not None:
       term = cast(SettleCommand, cmd_mgr.get_term("twist"))
       moving = term.effective_stepping_speed() >= moving_threshold
       if moving.any():
-        env.extras["log"]["Settle/moving_foot_lateral_gap_m"] = lateral_gap[
-          moving
-        ].mean()
-  return lateral_deficit + euclid_deficit
+        logs["Settle/moving_foot_lateral_gap_m"] = lateral_gap[moving].mean()
+      if (
+        hasattr(term, "body_velocity")
+        and hasattr(term, "command")
+        and hasattr(term, "target_yaw_rate")
+      ):
+        speed = term.body_velocity.norm(dim=-1)
+        forward_straight = (
+          (speed > 0.10)
+          & (term.command[:, 0] > 0.85 * speed)
+          & (term.target_yaw_rate.abs() < 0.20)
+        )
+        if forward_straight.any():
+          logs["Settle/forward_foot_lateral_gap_m"] = lateral_gap[
+            forward_straight
+          ].mean()
+          logs["Settle/forward_foot_narrow_17cm_frac"] = (
+            lateral_gap[forward_straight] < 0.17
+          ).float().mean()
+  return (
+    lateral_deficit
+    + lateral_excess
+    + quad_weight * (deficit_quad + excess_quad)
+    + euclid_deficit
+  )
 
 
 class BackwardLanding:
@@ -468,8 +521,10 @@ class BackwardLanding:
   def update(self, force_z, body_weight, height, phase, backward, logs):
     """Return swing weight, rebound cost and once-per-landing impact cost."""
     # Account for all 8 physics samples, including contacts between policy ticks.
+    # Require >=10% body weight (~21 N on PT2) so light 1-15 N toe grazes at
+    # swing initiation do not falsely trigger the 220 ms backward lift lockout.
     force = force_z.abs()
-    loaded = force >= 1.0
+    loaded = force >= (0.10 * body_weight)
     hit = loaded.any(-1)
     trailing = loaded.int().argmax(-1)
     bw = force.amax(-1) / body_weight
@@ -635,7 +690,7 @@ class SwingClearanceReward:
 
 
 class StepQuality:
-  """Compare consecutive landings during steady forward pulls, without a clock."""
+  """Compare consecutive landings during steady forward & backward pulls, without a clock."""
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     if cfg.params.get("min_peak_m", 0.030) <= 0:
@@ -644,6 +699,7 @@ class StepQuality:
     self.dt = env.step_dt
     self.steady_steps = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
     self.last_mask = torch.zeros_like(self.term.mask)
+    self.last_backward = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
     self.reference = torch.zeros_like(self.term.body_velocity)
     self.last_side = torch.zeros(env.num_envs, 2, dtype=torch.bool, device=env.device)
     self.last_step = torch.zeros(env.num_envs, 3, device=env.device)
@@ -657,6 +713,7 @@ class StepQuality:
     self.last_step[ids] = 0.0
     self.reference[ids] = 0.0
     self.last_mask[ids] = False
+    self.last_backward[ids] = False
 
   def __call__(
     self,
@@ -673,28 +730,32 @@ class StepQuality:
     air_symmetry_weight: float = 0.06,
     max_step_length_m: float = 0.30,
     long_step_weight: float = 0.25,
+    short_step_weight: float = 0.25,
   ) -> torch.Tensor:
     swing = env.reward_manager.get_term_cfg("swing_clearance").func
     swing.landing_terms(env)
     term = self.term
     target = term.body_velocity
     speed = target.norm(dim=-1)
-    # Gate by commanded motion. A hand or reference change starts a fresh pair.
+    # Gate by steady straight forward OR straight backward motion (both need
+    # >=30 mm lift, alternating sides, and left-right symmetry). Switching
+    # forward <-> backward starts a fresh pair.
     straight = (
       (speed > min_speed_m_s)
-      & (term.command[:, 0] > min_alignment_cos * speed)
+      & (term.command[:, 0].abs() > min_alignment_cos * speed)
       & (term.target_yaw_rate.abs() < max_yaw_rate_rad_s)
       & ~term.rc_active
-      & ~term.backward_mode
       & (term.follow_force.norm(dim=-1) > 0)
     )
     changed = (
       (term.mask != self.last_mask).any(-1)
+      | (term.backward_mode != self.last_backward)
       | ((target - self.reference).norm(dim=-1) > 0.06)
       | (self.steady_steps == 0)
     )
     self.reference.copy_(torch.where(changed[:, None], target, self.reference))
     self.last_mask.copy_(term.mask)
+    self.last_backward.copy_(term.backward_mode)
     self.steady_steps.copy_(
       torch.where(straight, torch.where(changed, 1, self.steady_steps + 1), 0)
     )
@@ -726,6 +787,9 @@ class StepQuality:
     low = (1.0 - peaks / min_peak_m).clamp(0, 1).square()
     cost = low_peak_weight * (low * landed).sum(-1)
     cost += single * long_step_weight * excess(length, max_step_length_m, 0.080)
+    # Penalize stuck-phase limping where the landing foot stays strictly behind the
+    # stance foot along travel direction (e.g., single-foot backward toe-tapping).
+    cost += single * short_step_weight * excess(-length, 0.0, 0.080)
     cost += pair * (
       peak_symmetry_weight * excess(dh, 0.008, 0.020)
       + length_symmetry_weight * excess(dl, 0.030, 0.080)
@@ -741,9 +805,20 @@ class StepQuality:
 
     # Keep event counts outside extras["log"], which mjlab clears on any reset.
     # Sum by wrist condition on device, then divide once per training rollout.
+    # Forward wrist groups remain comparable across runs; backward wrist steps
+    # are tracked separately under Steps/backward_pull/*.
     left, right, upper_l, upper_r = term.mask.unbind(-1)
     wrist_only = ~(upper_l | upper_r)
-    groups = torch.stack((left & ~right, right & ~left, left & right), dim=0)
+    fwd = ~term.backward_mode
+    groups = torch.stack(
+      (
+        (left & ~right) & fwd,
+        (right & ~left) & fwd,
+        (left & right) & fwd,
+        (left | right) & term.backward_mode,
+      ),
+      dim=0,
+    )
     counts = torch.stack(
       (
         pair,
@@ -766,7 +841,8 @@ class StepQuality:
 def step_metrics(rollout: torch.Tensor) -> dict[str, float]:
   """Event-weighted wrist metrics. Omit undefined means when no step occurred."""
   metrics = {}
-  for hand, row in zip(("left", "right", "both"), rollout.tolist(), strict=True):
+  group_names = ("left", "right", "both", "backward")[: len(rollout)]
+  for hand, row in zip(group_names, rollout.tolist(), strict=True):
     pairs, dh, dl, air, repeats, low, nl, nr, hl, hr = row
     key = f"Steps/{hand}_pull/"
     metrics[key + "pairs"] = pairs
@@ -800,13 +876,13 @@ def clock_free_gait_terms(
   single_support_weight: float = 0.7,
   air_time_weight: float = 1.0,
   short_air_weight: float = 1.5,
-  long_air_weight: float = 1.5,
+  long_air_weight: float = 2.5,
   double_stance_weight: float = 0.5,
   symmetry_weight: float = 0.8,
   stand_still_weight: float = 1.0,
   air_time_min_s: float = 0.16,
   air_time_max_s: float = 0.28,
-  over_air_start_s: float = 0.34,
+  over_air_start_s: float = 0.30,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Clock-free stepping & standing stability shaping without any phase oscillator.
 
@@ -881,11 +957,12 @@ class ClockFreeGaitReward:
     single_support_weight: float = 0.7,
     air_time_weight: float = 1.0,
     short_air_weight: float = 1.5,
-    long_air_weight: float = 1.5,
+    long_air_weight: float = 2.5,
     double_stance_weight: float = 0.5,
     symmetry_weight: float = 0.8,
     stand_still_weight: float = 1.0,
     air_time_min_s: float = 0.16,
+    over_air_start_s: float = 0.30,
     min_peak_height_m: float = 0.035,
     command_threshold_m_s: float = 0.05,
   ) -> torch.Tensor:
@@ -929,6 +1006,7 @@ class ClockFreeGaitReward:
       symmetry_weight=symmetry_weight,
       stand_still_weight=stand_still_weight,
       air_time_min_s=air_time_min_s,
+      over_air_start_s=over_air_start_s,
     )
 
     logs = env.extras["log"]

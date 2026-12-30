@@ -249,11 +249,12 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         "single_support_weight": 0.7,
         "air_time_weight": 1.0,
         "short_air_weight": 1.5,
-        "long_air_weight": 1.5,
+        "long_air_weight": 2.5,
         "double_stance_weight": 0.5,
         "symmetry_weight": 0.8,
         "stand_still_weight": 1.0,
         "air_time_min_s": 0.16,
+        "over_air_start_s": 0.30,
         "min_peak_height_m": 0.035,
         "command_threshold_m_s": 0.05,
       },
@@ -263,7 +264,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       weight=5.5,
       params={
         "target_height_m": 0.045,
-        "max_height_m": 0.075,
+        "max_height_m": 0.068,
         "command_threshold_m_s": 0.05,
       },
     ),
@@ -303,10 +304,53 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       },
     ),
     "ankle_roll": RewardTermCfg(func=mdp.ankle_roll_l2, weight=-1.5),
+    "hip_roll_abduction": RewardTermCfg(
+      func=mdp.hip_roll_abduction_l2,
+      weight=-6.0,
+      params={
+        "deadband_rad": 0.10,
+        "adduction_deadband_rad": 0.02,
+        "adduction_scale": 2.0,
+      },
+    ),
     "foot_distance": RewardTermCfg(
       func=foot_distance_penalty,
       weight=-22.0,
-      params={"min_distance": 0.17, "min_lateral_distance": 0.18},
+      params={
+        "min_distance": 0.17,
+        "min_lateral_distance": 0.19,
+        "max_lateral_distance": 0.25,
+        "lateral_quad_scale": 0.03,
+        "quad_weight": 0.15,
+      },
+    ),
+    "straight_foot_yaw": RewardTermCfg(
+      func=mdp.straight_foot_yaw_penalty,
+      weight=-1.5,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "deadband_rad": math.radians(4.0),
+        "std_rad": math.radians(8.0),
+        "stance_weight": 1.0,
+        "swing_weight": 0.5,
+        "foot_names": PT2_FOOT_BODY_NAMES,
+        "asset_cfg": SceneEntityCfg(
+          "robot", body_names=PT2_FOOT_BODY_NAMES, preserve_order=True
+        ),
+      },
+    ),
+    "foot_contact_yaw_slip": RewardTermCfg(
+      func=mdp.foot_contact_yaw_slip,
+      weight=-0.10,
+      params={
+        "sensor_name": "feet_ground_contact",
+        "contact_force_threshold": 1.0,
+        "velocity_deadband": 0.05,
+        "foot_names": PT2_FOOT_BODY_NAMES,
+        "asset_cfg": SceneEntityCfg(
+          "robot", body_names=PT2_FOOT_BODY_NAMES, preserve_order=True
+        ),
+      },
     ),
     "slip": RewardTermCfg(
       func=mdp.foot_slip,
@@ -334,7 +378,7 @@ def pt2_settle_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       params={"walking_threshold": 0.05},
     ),
     # 3. Upper-body compliance, nullspace regularization & calm unloaded arm.
-    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=1.8),
+    "arm_tracking": RewardTermCfg(func=mdp.arm_tracking, weight=2.2),
     "spring_matching": RewardTermCfg(func=mdp.spring_matching, weight=0.5),
     "unloaded_arm_posture": RewardTermCfg(func=mdp.unloaded_arm_posture, weight=1.5),
     "arm_nullspace": RewardTermCfg(func=mdp.arm_nullspace_regularization, weight=-1.0),
